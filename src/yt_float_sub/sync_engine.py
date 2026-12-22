@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -12,6 +12,67 @@ class SubtitleCue:
     start_ms: int
     end_ms: int
     text: str
+
+
+@dataclass(frozen=True)
+class ArticleParagraph:
+    """Merged continuous paragraph (English + optional Chinese) for podcast article reading."""
+
+    primary: str
+    secondary: str
+
+
+def build_article_paragraphs(
+    cues: List[SubtitleCue],
+    translations: Dict[int, str],
+    max_cues_per_paragraph: int = 6,
+    pause_gap_ms: int = 2500,
+) -> List[ArticleParagraph]:
+    """Merge fragmented short subtitle cues into readable bilingual paragraphs without timestamps."""
+    if not cues:
+        return []
+
+    paragraphs: List[ArticleParagraph] = []
+    en_buf: List[str] = []
+    zh_buf: List[str] = []
+
+    def _flush() -> None:
+        if not en_buf:
+            return
+        en_text = " ".join(s.strip() for s in en_buf if s.strip()).strip()
+        zh_text = "".join(
+            (s.strip() + (" " if s.strip() and s.strip()[-1].isascii() else ""))
+            for s in zh_buf
+            if s.strip()
+        ).strip()
+        if en_text:
+            paragraphs.append(ArticleParagraph(primary=en_text, secondary=zh_text))
+        en_buf.clear()
+        zh_buf.clear()
+
+    sentence_end = (".", "?", "!", "。", "？", "！")
+
+    for idx, cue in enumerate(cues):
+        text = cue.text.strip()
+        if not text:
+            continue
+
+        if en_buf and idx > 0:
+            prev_cue = cues[idx - 1]
+            if cue.start_ms - prev_cue.end_ms >= pause_gap_ms:
+                _flush()
+
+        en_buf.append(text)
+        tr = translations.get(idx, "").strip()
+        if tr:
+            zh_buf.append(tr)
+
+        ends_sentence = text.endswith(sentence_end)
+        if len(en_buf) >= max_cues_per_paragraph or (ends_sentence and len(en_buf) >= 3):
+            _flush()
+
+    _flush()
+    return paragraphs
 
 
 class SubtitleTrack:

@@ -454,6 +454,46 @@ class AdbMonitor:
         """Send KEYCODE_MEDIA_PLAY_PAUSE (85) to toggle Android playback."""
         return self._send_media_keyevent(85, serial_override=serial_override)
 
+    def seek_youtube(
+        self,
+        video_id: str,
+        seconds: int,
+        package: str = "com.google.android.youtube",
+        serial_override: str = "",
+    ) -> Tuple[bool, str]:
+        """Jump YouTube Android app to a specific timestamp using VIEW intent."""
+        if not video_id or video_id.startswith("music:"):
+            return False, "当前媒体暂不支持外部精确跳转"
+        target_serial = serial_override or self.serial
+        if not target_serial:
+            status = self.check_connection()
+            if not status.connected:
+                return False, status.summary
+            target_serial = status.serial
+        sec = max(0, int(seconds))
+        url = f"https://www.youtube.com/watch?v={video_id}&t={sec}s"
+        try:
+            proc = subprocess.run(
+                [
+                    *self._base_cmd(serial_override=target_serial),
+                    "shell",
+                    "am",
+                    "start",
+                    "-a",
+                    "android.intent.action.VIEW",
+                    "-d",
+                    url,
+                    package or "com.google.android.youtube",
+                ],
+                timeout=self.timeout_sec,
+                **_subprocess_kwargs(),
+            )
+            if proc.returncode == 0:
+                return True, f"已跳转至 {sec}s"
+            return False, (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        except Exception as exc:
+            return False, str(exc)
+
     def poll_youtube(self) -> Tuple[Optional[PlaybackSnapshot], DeviceStatus]:
         """Poll current YouTube playback snapshot via `dumpsys media_session`."""
         status = self.check_connection()

@@ -4,19 +4,35 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPixmap
+from PySide6.QtCore import QModelIndex, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPixmap,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QButtonGroup,
     QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QListView,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
@@ -26,7 +42,13 @@ from .config import AppConfig
 from .overlay_ui import format_ms
 from .settings_view import SettingsView
 from .sync_engine import SubtitleCue
-from .transcript_view import TranscriptView
+from .transcript_view import (
+    ROLE_ACTIVE,
+    ROLE_PRIMARY,
+    ROLE_SECONDARY,
+    TranscriptListModel,
+    TranscriptView,
+)
 
 
 APP_STYLESHEET = """
@@ -239,6 +261,126 @@ def create_app_icon() -> QIcon:
     return QIcon(pixmap)
 
 
+class FocusSubtitleDelegate(QStyledItemDelegate):
+    """Centered immersive lyric/subtitle flow renderer for the Focus Home view."""
+
+    def __init__(self, config: AppConfig, parent=None) -> None:
+        super().__init__(parent)
+        self.config = config
+
+    def _fonts(self, is_active: bool):
+        fam = self.config.font_family or "Microsoft YaHei UI"
+        if is_active:
+            p_size = max(18, min(32, self.config.primary_font_size + 1))
+            s_size = max(14, min(24, self.config.secondary_font_size))
+        else:
+            p_size = max(13, min(20, self.config.primary_font_size - 6))
+            s_size = max(11, min(16, self.config.secondary_font_size - 5))
+        p_font = QFont(fam, p_size)
+        p_font.setBold(is_active)
+        s_font = QFont(fam, s_size)
+        return p_font, s_font
+
+    @staticmethod
+    def _text_h(font: QFont, text: str, width: int) -> int:
+        if not text:
+            return 0
+        fm = QFontMetrics(font)
+        return fm.boundingRect(
+            0, 0, max(160, width), 1000, Qt.TextFlag.TextWordWrap, text
+        ).height()
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
+        is_active = bool(index.data(ROLE_ACTIVE))
+        p_font, s_font = self._fonts(is_active)
+        avail_w = max(240, option.rect.width() - 80)
+        en = index.data(ROLE_PRIMARY) or ""
+        zh = (index.data(ROLE_SECONDARY) or "") if self.config.show_bilingual else ""
+
+        en_h = self._text_h(p_font, en, avail_w)
+        zh_h = self._text_h(s_font, zh, avail_w)
+        gap = max(4, self.config.bilingual_gap) if zh_h else 0
+        pad = 24 if is_active else 14
+        return QSize(option.rect.width(), max(44, en_h + gap + zh_h + pad))
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        is_active = bool(index.data(ROLE_ACTIVE))
+        is_hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        rect = option.rect.adjusted(20, 4, -20, -4)
+
+        if is_active:
+            path = QPainterPath()
+            path.addRoundedRect(rect, 12, 12)
+            painter.fillPath(path, QColor(59, 130, 246, 28))
+        elif is_hovered:
+            path = QPainterPath()
+            path.addRoundedRect(rect, 10, 10)
+            painter.fillPath(path, QColor(255, 255, 255, 14))
+
+        p_font, s_font = self._fonts(is_active)
+        en = index.data(ROLE_PRIMARY) or ""
+        zh = (index.data(ROLE_SECONDARY) or "") if self.config.show_bilingual else ""
+        text_w = max(160, rect.width() - 32)
+        en_h = self._text_h(p_font, en, text_w)
+        zh_h = self._text_h(s_font, zh, text_w)
+        gap = max(4, self.config.bilingual_gap) if zh_h else 0
+        total_h = en_h + gap + zh_h
+        y = rect.top() + max(4, (rect.height() - total_h) // 2)
+
+        painter.setFont(p_font)
+        if is_active:
+            painter.setPen(QColor(self.config.primary_color or "#FFFFFF"))
+        elif is_hovered:
+            painter.setPen(QColor(226, 232, 240, 210))
+        else:
+            painter.setPen(QColor(148, 163, 184, 125))
+        painter.drawText(
+            QRect(rect.left() + 16, y, text_w, en_h + 4),
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+            en,
+        )
+        y += en_h + gap
+
+        if zh:
+            painter.setFont(s_font)
+            if is_active:
+                painter.setPen(QColor(self.config.secondary_color or "#FFE082"))
+            elif is_hovered:
+                painter.setPen(QColor(255, 224, 130, 170))
+            else:
+                painter.setPen(QColor(148, 163, 184, 90))
+            painter.drawText(
+                QRect(rect.left() + 16, y, text_w, zh_h + 4),
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                zh,
+            )
+
+        painter.restore()
+
+
+class FocusSubtitleListView(QListView):
+    """Scrollable centered subtitle flow that pauses auto-follow briefly when user scrolls."""
+
+    user_scrolled = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setStyleSheet(
+            "QListView { background: transparent; border: none; outline: none; }"
+        )
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        self.user_scrolled.emit()
+        super().wheelEvent(event)
+
+
 class ControlPanelWindow(QMainWindow):
     """Three-view desktop window: Focus Subtitle Home / Full Transcript / Settings."""
 
@@ -247,6 +389,7 @@ class ControlPanelWindow(QMainWindow):
     toggle_phone_play_pause_requested = Signal()
     manual_url_submitted = Signal(str)
     offset_changed = Signal(int)
+    seek_cue_requested = Signal(int)  # target start_ms
 
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
@@ -256,6 +399,12 @@ class ControlPanelWindow(QMainWindow):
         self._is_phone_playing = False
         self._current_en = ""
         self._current_zh = ""
+        self._focus_cues: List[SubtitleCue] = []
+        self._focus_auto_follow_paused = False
+        self._focus_resume_timer = QTimer(self)
+        self._focus_resume_timer.setSingleShot(True)
+        self._focus_resume_timer.setInterval(4000)
+        self._focus_resume_timer.timeout.connect(self._resume_focus_auto_follow)
 
         self.setWindowTitle("YT Float Sub · 安卓 YouTube 悬浮字幕")
         self.setWindowIcon(create_app_icon())
@@ -263,6 +412,8 @@ class ControlPanelWindow(QMainWindow):
         self.setMinimumSize(780, 540)
         self.setStyleSheet(APP_STYLESHEET)
 
+        self.focus_model = TranscriptListModel(self)
+        self.focus_delegate = FocusSubtitleDelegate(config, self)
         self.transcript_view = TranscriptView(self)
         self.settings_view = SettingsView(config, self)
 
@@ -386,16 +537,16 @@ class ControlPanelWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(14)
 
-        # Focused Subtitle Display Card
+        # Focused Subtitle Display Card (Scrollable + Click-to-Seek)
         focus_card = QFrame()
         focus_card.setObjectName("focusCard")
         fc_layout = QVBoxLayout(focus_card)
-        fc_layout.setContentsMargins(32, 24, 32, 24)
-        fc_layout.setSpacing(16)
+        fc_layout.setContentsMargins(20, 16, 20, 16)
+        fc_layout.setSpacing(10)
 
         # Top micro row inside focus card
         meta_row = QHBoxLayout()
-        self.sub_status_lbl = QLabel("在手机 YouTube 官方 App 打开任意视频后将自动同步")
+        self.sub_status_lbl = QLabel("在手机播放 YouTube / 网易云 / Spotify 后自动同步 · 滚轮上下浏览 · 点击字幕跳转播放")
         self.sub_status_lbl.setObjectName("muted")
         meta_row.addWidget(self.sub_status_lbl, stretch=1)
 
@@ -405,41 +556,14 @@ class ControlPanelWindow(QMainWindow):
         meta_row.addWidget(self.btn_copy_current)
         fc_layout.addLayout(meta_row)
 
-        fc_layout.addStretch(1)
+        self.focus_list = FocusSubtitleListView(focus_card)
+        self.focus_list.setModel(self.focus_model)
+        self.focus_list.setItemDelegate(self.focus_delegate)
+        self.focus_list.setResizeMode(QListView.ResizeMode.Adjust)
+        self.focus_list.user_scrolled.connect(self._on_focus_user_scrolled)
+        self.focus_list.clicked.connect(self._on_focus_item_clicked)
+        fc_layout.addWidget(self.focus_list, stretch=1)
 
-        # Previous cue (dimmed context)
-        self.prev_lbl = QLabel("")
-        self.prev_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.prev_lbl.setWordWrap(True)
-        self.prev_lbl.setStyleSheet("color: rgba(148, 163, 184, 130); font-size: 14px;")
-        fc_layout.addWidget(self.prev_lbl)
-
-        # Current primary subtitle (selectable, large, centered)
-        self.cur_primary_lbl = QLabel("等待手机播放 YouTube 视频...")
-        self.cur_primary_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cur_primary_lbl.setWordWrap(True)
-        self.cur_primary_lbl.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
-        fc_layout.addWidget(self.cur_primary_lbl)
-
-        # Current secondary subtitle (translated, selectable)
-        self.cur_secondary_lbl = QLabel("")
-        self.cur_secondary_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cur_secondary_lbl.setWordWrap(True)
-        self.cur_secondary_lbl.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
-        fc_layout.addWidget(self.cur_secondary_lbl)
-
-        # Next cue (dimmed context)
-        self.next_lbl = QLabel("")
-        self.next_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.next_lbl.setWordWrap(True)
-        self.next_lbl.setStyleSheet("color: rgba(148, 163, 184, 130); font-size: 14px;")
-        fc_layout.addWidget(self.next_lbl)
-
-        fc_layout.addStretch(1)
         layout.addWidget(focus_card, stretch=1)
 
         # Compact Bottom Playback Control Bar
@@ -499,24 +623,9 @@ class ControlPanelWindow(QMainWindow):
         self.apply_focus_styles()
 
     def apply_focus_styles(self) -> None:
-        fam = self.config.font_family or "Microsoft YaHei UI"
-        p_size = max(20, min(36, self.config.primary_font_size + 2))
-        s_size = max(16, min(28, self.config.secondary_font_size + 1))
-
-        p_font = QFont(fam, p_size)
-        p_font.setBold(True)
-        self.cur_primary_lbl.setFont(p_font)
-        self.cur_primary_lbl.setStyleSheet(
-            f"color: {self.config.primary_color or '#FFFFFF'};"
-        )
-
-        s_font = QFont(fam, s_size)
-        self.cur_secondary_lbl.setFont(s_font)
-        self.cur_secondary_lbl.setStyleSheet(
-            f"color: {self.config.secondary_color or '#FFE082'}; "
-            f"margin-top: {max(0, self.config.bilingual_gap)}px;"
-        )
-        self.cur_secondary_lbl.setVisible(self.config.show_bilingual)
+        self.focus_delegate.config = self.config
+        self.focus_list.doItemsLayout()
+        self.focus_list.viewport().update()
 
     def _apply_badge_style(self, level: str, text: str) -> None:
         palette = {
@@ -576,18 +685,6 @@ class ControlPanelWindow(QMainWindow):
     ) -> None:
         self._current_en = cur_primary
         self._current_zh = cur_secondary
-        if prev_text != self.prev_lbl.text():
-            self.prev_lbl.setText(prev_text)
-        if cur_primary != self.cur_primary_lbl.text():
-            self.cur_primary_lbl.setText(cur_primary or "...")
-        if self.config.show_bilingual:
-            if cur_secondary != self.cur_secondary_lbl.text():
-                self.cur_secondary_lbl.setText(cur_secondary)
-            self.cur_secondary_lbl.setVisible(bool(cur_secondary))
-        else:
-            self.cur_secondary_lbl.setVisible(False)
-        if next_text != self.next_lbl.text():
-            self.next_lbl.setText(next_text)
 
     def update_playback_time(self, position_ms: int, is_playing: bool) -> None:
         icon = "▶" if is_playing else "⏸"
@@ -601,13 +698,35 @@ class ControlPanelWindow(QMainWindow):
     def load_transcript_cues(
         self, cues: List[SubtitleCue], initial_translations: Optional[Dict[int, str]] = None
     ) -> None:
+        self._focus_cues = list(cues)
+        self.focus_model.set_cues(cues, initial_translations)
         self.transcript_view.load_cues(cues, initial_translations)
 
     def update_transcript_translations(self, updates: Dict[int, str]) -> None:
+        self.focus_model.update_translations(updates)
         self.transcript_view.update_translations(updates)
 
     def highlight_transcript_index(self, idx: int) -> None:
+        focus_row = self.focus_model.set_active_cue_index(idx)
+        if focus_row is not None and not self._focus_auto_follow_paused:
+            self.focus_list.scrollTo(
+                self.focus_model.index(focus_row),
+                QAbstractItemView.ScrollHint.PositionAtCenter,
+            )
         self.transcript_view.highlight_cue_index(idx)
+
+    def _on_focus_user_scrolled(self) -> None:
+        self._focus_auto_follow_paused = True
+        self._focus_resume_timer.start()
+
+    def _resume_focus_auto_follow(self) -> None:
+        self._focus_auto_follow_paused = False
+
+    def _on_focus_item_clicked(self, index: QModelIndex) -> None:
+        row = index.row()
+        if 0 <= row < len(self._focus_cues):
+            self._focus_auto_follow_paused = False
+            self.seek_cue_requested.emit(self._focus_cues[row].start_ms)
 
     def set_full_translate_running(self, running: bool, progress_text: str = "") -> None:
         self.transcript_view.set_full_translate_running(running, progress_text)

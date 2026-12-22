@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from html import escape as html_escape
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -25,23 +26,24 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
-    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListView,
     QPushButton,
+    QStackedWidget,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
 from .file_dialog import pick_save_file
 from .overlay_ui import format_ms
-from .sync_engine import SubtitleCue
+from .sync_engine import SubtitleCue, build_article_paragraphs
 
 
 ROLE_TIME = Qt.ItemDataRole.UserRole + 1
@@ -155,8 +157,18 @@ class TranscriptListModel(QAbstractListModel):
     def translated_count(self) -> int:
         return sum(1 for v in self._translations.values() if v.strip())
 
-    def export_full_text(self) -> str:
-        blocks: List[str] = []
+    def export_full_text(self, article_mode: bool = False) -> str:
+        if article_mode:
+            paragraphs = build_article_paragraphs(self._cues, self._translations)
+            blocks: List[str] = []
+            for p in paragraphs:
+                if p.secondary:
+                    blocks.append(f"{p.primary}\n{p.secondary}")
+                else:
+                    blocks.append(p.primary)
+            return "\n\n".join(blocks)
+
+        blocks = []
         for idx, cue in enumerate(self._cues):
             ts = format_ms(cue.start_ms)
             tr = self._translations.get(idx, "").strip()
@@ -165,6 +177,38 @@ class TranscriptListModel(QAbstractListModel):
             else:
                 blocks.append(f"[{ts}]\n{cue.text}")
         return "\n\n".join(blocks)
+
+    def render_article_html(self, filter_text: str = "") -> str:
+        paragraphs = build_article_paragraphs(self._cues, self._translations)
+        q = filter_text.strip().lower()
+        if q:
+            paragraphs = [
+                p
+                for p in paragraphs
+                if q in p.primary.lower() or q in p.secondary.lower()
+            ]
+        if not paragraphs:
+            return (
+                "<div style='color:#64748B; padding:24px; text-align:center;'>"
+                "暂无匹配内容</div>"
+            )
+        chunks: List[str] = []
+        for p in paragraphs:
+            en_html = html_escape(p.primary)
+            zh_html = html_escape(p.secondary)
+            block = (
+                "<div style='margin-bottom:20px; padding:14px 16px; "
+                "background-color:#171D28; border-radius:10px;'>"
+                f"<div style='color:#F1F5F9; font-size:15px; line-height:1.75;'>{en_html}</div>"
+            )
+            if zh_html:
+                block += (
+                    f"<div style='color:#FFE082; font-size:14px; line-height:1.75; "
+                    f"margin-top:8px;'>{zh_html}</div>"
+                )
+            block += "</div>"
+            chunks.append(block)
+        return "".join(chunks)
 
 
 class TranscriptItemDelegate(QStyledItemDelegate):
@@ -288,6 +332,11 @@ class TranscriptView(QWidget):
         head.addWidget(self.stats_lbl)
         head.addStretch()
 
+        self.chk_article_mode = QCheckBox("文章模式（去时间轴）")
+        self.chk_article_mode.setToolTip("去掉时间戳，将碎片字幕自动拼接成连续双语段落，适合阅读播客")
+        self.chk_article_mode.toggled.connect(self._on_article_mode_toggled)
+        head.addWidget(self.chk_article_mode)
+
         self.chk_auto_scroll = QCheckBox("自动跟随")
         self.chk_auto_scroll.setChecked(True)
         head.addWidget(self.chk_auto_scroll)
@@ -320,7 +369,9 @@ class TranscriptView(QWidget):
         search_row.addWidget(self.hint_lbl)
         layout.addLayout(search_row)
 
-        # ListView
+        # Stacked views: 0 = timeline QListView, 1 = continuous bilingual article QTextBrowser
+        self.view_stack = QStackedWidget()
+
         self.list_view = QListView()
         self.list_view.setObjectName("transcriptView")
         self.list_view.setModel(self.model)
@@ -329,7 +380,19 @@ class TranscriptView(QWidget):
         self.list_view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.list_view.setSpacing(2)
         self.list_view.clicked.connect(self._on_item_clicked)
-        layout.addWidget(self.list_view, stretch=1)
+        self.view_stack.addWidget(self.list_view)
+
+        self.article_browser = QTextBrowser()
+        self.article_browser.setOpenLinks(False)
+        self.article_browser.setStyleSheet(
+            "QTextBrowser { background-color: #111620; border: 1px solid #232C3D; "
+            "border-radius: 10px; padding: 12px; color: #E2E8F0; "
+            "selection-background-color: #3B82F6; }"
+        )
+        self.view_stack.addWidget(self.article_browser)
+
+        layout.addWidget(self.view_stack, stretch=1)
+        return
 
     # --- Public API ---
 
@@ -338,10 +401,32 @@ class TranscriptView(QWidget):
     ) -> None:
         self.model.set_cues(cues, initial_translations)
         self._refresh_stats()
+        if self.chk_article_mode.isChecked():
+            self._refresh_article_view()
 
     def update_translations(self, updates: Dict[int, str]) -> None:
         self.model.update_translations(updates)
         self._refresh_stats()
+        if self.chk_article_mode.isChecked():
+            self._refresh_article_view()
+
+    def _on_article_mode_toggled(self, checked: bool) -> None:
+        self.view_stack.setCurrentIndex(1 if checked else 0)
+        self.chk_auto_scroll.setEnabled(not checked)
+        if checked:
+            self.hint_lbl.setText("文章模式：已合并为连续双语段落，可直接划选复制")
+            self._refresh_article_view()
+        else:
+            self.hint_lbl.setText("时间轴模式：点击任意一句即可一键复制该段中英字幕")
+
+    def _refresh_article_view(self) -> None:
+        sb = self.article_browser.verticalScrollBar()
+        pos = sb.value() if sb is not None else 0
+        self.article_browser.setHtml(
+            self.model.render_article_html(self.search_input.text())
+        )
+        if sb is not None:
+            sb.setValue(pos)
 
     def highlight_cue_index(self, cue_idx: int) -> None:
         visible_row = self.model.set_active_cue_index(cue_idx)
@@ -371,6 +456,8 @@ class TranscriptView(QWidget):
     def _on_search_changed(self, text: str) -> None:
         self.model.set_filter(text)
         self._refresh_stats()
+        if self.chk_article_mode.isChecked():
+            self._refresh_article_view()
 
     def _on_item_clicked(self, index: QModelIndex) -> None:
         en = index.data(ROLE_PRIMARY) or ""
@@ -382,14 +469,14 @@ class TranscriptView(QWidget):
             self.hint_lbl.setText(f"已复制 [{ts}] 字幕到剪贴板")
 
     def _copy_full(self) -> None:
-        full = self.model.export_full_text()
+        full = self.model.export_full_text(article_mode=self.chk_article_mode.isChecked())
         if not full:
             return
         QApplication.clipboard().setText(full)
-        self.hint_lbl.setText(f"已复制全部 {self.model.total_cue_count()} 句字幕")
+        self.hint_lbl.setText("已复制全文字幕到剪贴板")
 
     def _export_txt(self) -> None:
-        full = self.model.export_full_text()
+        full = self.model.export_full_text(article_mode=self.chk_article_mode.isChecked())
         if not full:
             return
         path = pick_save_file(self, "导出双语字幕", "subtitles.txt")

@@ -100,6 +100,32 @@ class MediaKeyThread(QThread):
         self.finished_key.emit(ok, msg)
 
 
+class SeekYoutubeThread(QThread):
+    """Background worker to jump YouTube Android app to a clicked cue timestamp."""
+
+    finished_seek = Signal(bool, str)
+
+    def __init__(
+        self, adb_path: str, serial: str, video_id: str, seconds: int, package: str
+    ) -> None:
+        super().__init__()
+        self.adb_path = adb_path
+        self.serial = serial
+        self.video_id = video_id
+        self.seconds = seconds
+        self.package = package
+
+    def run(self) -> None:
+        monitor = AdbMonitor(adb_path=self.adb_path, serial=self.serial)
+        ok, msg = monitor.seek_youtube(
+            video_id=self.video_id,
+            seconds=self.seconds,
+            package=self.package,
+            serial_override=self.serial,
+        )
+        self.finished_seek.emit(ok, msg)
+
+
 class SubtitleLoadThread(QThread):
     """Background worker that resolves video/song and downloads synced subtitles or LRC lyrics."""
 
@@ -323,6 +349,7 @@ class Controller(QObject):
         self.panel.toggle_phone_play_pause_requested.connect(self._on_toggle_phone_play_pause)
         self.panel.manual_url_submitted.connect(self._on_manual_url)
         self.panel.offset_changed.connect(self._on_offset_changed)
+        self.panel.seek_cue_requested.connect(self._on_seek_cue)
 
         # Transcript View -> Controller
         self.panel.transcript_view.translate_full_requested.connect(self._on_toggle_full_translate)
@@ -408,6 +435,34 @@ class Controller(QObject):
             self._send_phone_media_action("pause")
         else:
             self._send_phone_media_action("play")
+
+    def _on_seek_cue(self, start_ms: int) -> None:
+        vid = self.sync_engine.video_id
+        if not vid or vid.startswith("music:"):
+            self.panel.update_subtitle_status("当前音乐 App 暂不支持外部精确跳转，仅 YouTube 支持点击跳转")
+            return
+        serial = self._latest_status.serial if self._latest_status else self.config.adb_serial
+        pkg = (
+            self._latest_snapshot.package
+            if self._latest_snapshot and self._latest_snapshot.source_type == "youtube"
+            else "com.google.android.youtube"
+        )
+        worker = SeekYoutubeThread(
+            adb_path=self.config.adb_path,
+            serial=serial,
+            video_id=vid,
+            seconds=max(0, start_ms // 1000),
+            package=pkg,
+        )
+        worker.finished_seek.connect(self._on_seek_finished)
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_seek_finished(self, ok: bool, msg: str) -> None:
+        if ok:
+            self.adb_thread.trigger_immediate_poll()
+        else:
+            self.panel.update_subtitle_status(f"跳转失败: {msg}")
 
     def _on_refresh_connection(self) -> None:
         self.adb_thread.trigger_immediate_poll()

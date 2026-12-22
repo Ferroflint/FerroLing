@@ -12,7 +12,12 @@ from yt_float_sub.adb_monitor import (
 )
 from yt_float_sub.config import AppConfig
 from yt_float_sub.music_lyrics import parse_lrc
-from yt_float_sub.sync_engine import SubtitleCue, SubtitleTrack, SyncEngine
+from yt_float_sub.sync_engine import (
+    SubtitleCue,
+    SubtitleTrack,
+    SyncEngine,
+    build_article_paragraphs,
+)
 from yt_float_sub.youtube_subs import extract_video_id
 
 
@@ -201,6 +206,21 @@ class TestMusicLyrics(unittest.TestCase):
         self.assertEqual(track.cue_at(11000).text, "First line")
         self.assertEqual(track.cue_at(16000).text, "Chorus line")
         self.assertEqual(track.cue_at(31000).text, "Chorus line")
+
+    def test_build_article_paragraphs(self) -> None:
+        cues = [
+            SubtitleCue(0, 1000, "Hello everyone,"),
+            SubtitleCue(1100, 2000, "welcome to the podcast."),
+            SubtitleCue(2100, 3000, "Today we talk about sleep."),
+            SubtitleCue(8000, 9000, "Let's dive in."),
+        ]
+        trans = {0: "大家好，", 1: "欢迎来到播客。", 2: "今天聊睡眠。", 3: "我们开始吧。"}
+        paras = build_article_paragraphs(cues, trans, max_cues_per_paragraph=6, pause_gap_ms=2500)
+        self.assertEqual(len(paras), 2)
+        self.assertIn("welcome to the podcast.", paras[0].primary)
+        self.assertIn("今天聊睡眠。", paras[0].secondary)
+        self.assertEqual(paras[1].primary, "Let's dive in.")
+        self.assertEqual(paras[1].secondary, "我们开始吧。")
 
 
 if __name__ == "__main__":
