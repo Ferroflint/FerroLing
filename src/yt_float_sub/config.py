@@ -3,11 +3,27 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import List
+
+
+def get_default_config_path() -> Path:
+    """Return a stable per-user config path so settings persist across EXE upgrades and working dirs."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+        cfg_dir = base / "YTFloatSub"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+        cfg_dir = base / "yt-float-sub"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    return cfg_dir / "config.json"
+
+
+DEFAULT_CONFIG_PATH = get_default_config_path()
 
 
 def _default_adb_path() -> str:
@@ -23,9 +39,6 @@ def _default_adb_path() -> str:
             if c.exists():
                 return str(c)
     return "adb"
-
-
-DEFAULT_CONFIG_PATH = Path.cwd() / "config.json"
 
 
 DEFAULT_MEDIA_PACKAGES = [
@@ -79,6 +92,16 @@ class AppConfig:
 
     @classmethod
     def load(cls, path: Path = DEFAULT_CONFIG_PATH) -> "AppConfig":
+        # Migrate legacy local ./config.json if present and per-user config doesn't exist yet
+        if path == DEFAULT_CONFIG_PATH and not path.exists():
+            legacy = Path.cwd() / "config.json"
+            if legacy.exists():
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(legacy.read_text(encoding="utf-8"), encoding="utf-8")
+                except Exception:
+                    pass
+
         if not path.exists():
             return cls()
         try:
@@ -95,6 +118,7 @@ class AppConfig:
         return cfg
 
     def save(self, path: Path = DEFAULT_CONFIG_PATH) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             json.dumps(asdict(self), ensure_ascii=False, indent=2),
             encoding="utf-8",

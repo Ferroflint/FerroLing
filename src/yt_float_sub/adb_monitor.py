@@ -465,6 +465,35 @@ class AdbMonitor:
         except Exception as exc:
             return False, str(exc)
 
+    def bring_app_to_front(self, package: str, serial_override: str = "") -> Tuple[bool, str]:
+        """Bring a background media app to foreground so ADB media keyevents target it."""
+        if not package:
+            return False, "empty package"
+        target_serial = serial_override or self.serial
+        if not target_serial:
+            status = self.check_connection()
+            if not status.connected:
+                return False, status.summary
+            target_serial = status.serial
+        try:
+            proc = subprocess.run(
+                [
+                    *self._base_cmd(serial_override=target_serial),
+                    "shell",
+                    "monkey",
+                    "-p",
+                    package,
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    "1",
+                ],
+                timeout=self.timeout_sec,
+                **_subprocess_kwargs(),
+            )
+            return proc.returncode == 0, "OK"
+        except Exception as exc:
+            return False, str(exc)
+
     def send_media_pause(self, serial_override: str = "") -> Tuple[bool, str]:
         """Send KEYCODE_MEDIA_PAUSE (127) to pause Android playback."""
         return self._send_media_keyevent(127, serial_override=serial_override)

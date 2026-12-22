@@ -201,6 +201,25 @@ QPushButton#accentBtn {
 QPushButton#accentBtn:hover {
     background-color: #254875;
 }
+QPushButton#sourceTab {
+    background-color: #1A2130;
+    color: #94A3B8;
+    border: 1px solid #263145;
+    border-radius: 13px;
+    padding: 4px 11px;
+    font-size: 12px;
+    font-weight: 500;
+}
+QPushButton#sourceTab:hover {
+    background-color: #232D40;
+    color: #E2E8F0;
+}
+QPushButton#sourceTab:checked {
+    background-color: rgba(59, 130, 246, 0.24);
+    color: #93C5FD;
+    border: 1px solid #3B82F6;
+    font-weight: 700;
+}
 QCheckBox {
     spacing: 7px;
     color: #DCE5F4;
@@ -488,30 +507,37 @@ class ControlPanelWindow(QMainWindow):
         # Global Top Status Bar
         topbar = QFrame()
         topbar.setObjectName("topbar")
-        topbar.setFixedHeight(56)
+        topbar.setFixedHeight(48)
         top_layout = QHBoxLayout(topbar)
-        top_layout.setContentsMargins(18, 0, 18, 0)
-        top_layout.setSpacing(10)
+        top_layout.setContentsMargins(14, 0, 14, 0)
+        top_layout.setSpacing(8)
 
-        self.conn_badge = QLabel("● 正在检测设备...")
-        top_layout.addWidget(self.conn_badge)
+        self.conn_badge = QLabel("● 检测中")
+        self.conn_badge.setSizePolicy(
+            self.conn_badge.sizePolicy().horizontalPolicy(),
+            self.conn_badge.sizePolicy().verticalPolicy(),
+        )
+        top_layout.addWidget(self.conn_badge, alignment=Qt.AlignmentFlag.AlignVCenter)
 
-        self.player_combo = QComboBox()
-        self.player_combo.setMinimumWidth(250)
-        self.player_combo.setMaximumWidth(380)
-        self.player_combo.setToolTip("检测手机后台全部播放器，可手动点击切换")
-        self.player_combo.addItem("自动跟随 · 等待播放", "")
-        self.player_combo.currentIndexChanged.connect(self._on_player_combo_changed)
-        top_layout.addWidget(self.player_combo)
+        # Compact horizontal player source tab bar
+        self.player_tabs_container = QWidget()
+        self.player_tabs_layout = QHBoxLayout(self.player_tabs_container)
+        self.player_tabs_layout.setContentsMargins(2, 0, 2, 0)
+        self.player_tabs_layout.setSpacing(6)
+        self.player_tab_group = QButtonGroup(self)
+        self.player_tab_group.setExclusive(True)
+        top_layout.addWidget(self.player_tabs_container, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         top_layout.addStretch()
 
-        btn_refresh = QPushButton("刷新连接")
+        btn_refresh = QPushButton("刷新")
+        btn_refresh.setStyleSheet("padding: 4px 10px; font-size: 12px;")
         btn_refresh.clicked.connect(self.refresh_connection_requested.emit)
         top_layout.addWidget(btn_refresh)
 
-        self.btn_toggle_overlay = QPushButton("隐藏悬浮字幕")
+        self.btn_toggle_overlay = QPushButton("隐藏字幕")
         self.btn_toggle_overlay.setObjectName("primaryBtn")
+        self.btn_toggle_overlay.setStyleSheet("padding: 4px 12px; font-size: 12px;")
         self.btn_toggle_overlay.clicked.connect(self.toggle_overlay_requested.emit)
         top_layout.addWidget(self.btn_toggle_overlay)
 
@@ -636,24 +662,62 @@ class ControlPanelWindow(QMainWindow):
         self.focus_list.doItemsLayout()
         self.focus_list.viewport().update()
 
-    def _apply_badge_style(self, level: str, text: str) -> None:
+    def _apply_badge_style(self, level: str, text: str, tooltip: str = "") -> None:
         palette = {
-            "connected": ("#22C55E", "rgba(34, 197, 94, 0.16)", "rgba(34, 197, 94, 0.45)"),
-            "warning": ("#F59E0B", "rgba(245, 158, 11, 0.16)", "rgba(245, 158, 11, 0.45)"),
-            "error": ("#EF4444", "rgba(239, 68, 68, 0.16)", "rgba(239, 68, 68, 0.45)"),
+            "connected": ("#22C55E", "rgba(34, 197, 94, 0.14)", "rgba(34, 197, 94, 0.4)"),
+            "warning": ("#F59E0B", "rgba(245, 158, 11, 0.14)", "rgba(245, 158, 11, 0.4)"),
+            "error": ("#EF4444", "rgba(239, 68, 68, 0.14)", "rgba(239, 68, 68, 0.4)"),
         }
         fg, bg, border = palette.get(level, palette["warning"])
         self.conn_badge.setText(f"● {text}")
+        self.conn_badge.setToolTip(tooltip or text)
         self.conn_badge.setStyleSheet(
             f"color: {fg}; background-color: {bg}; border: 1px solid {border}; "
-            f"border-radius: 13px; padding: 5px 12px; font-weight: 700; font-size: 12px;"
+            f"border-radius: 10px; padding: 3px 9px; font-weight: 700; font-size: 11px;"
         )
 
-    def _on_player_combo_changed(self, index: int) -> None:
-        pkg = str(self.player_combo.itemData(index) or "")
+    def _on_player_tab_clicked(self, pkg: str) -> None:
         if pkg != self._selected_package:
             self._selected_package = pkg
             self.player_selected.emit(pkg)
+
+    def _rebuild_player_tabs(
+        self, connected: bool, sessions: List[PlaybackSnapshot]
+    ) -> None:
+        # Clear existing tab buttons
+        for btn in list(self.player_tab_group.buttons()):
+            self.player_tab_group.removeButton(btn)
+        while self.player_tabs_layout.count():
+            item = self.player_tabs_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        if not connected or not sessions:
+            lbl = QLabel("等待播放器..." if connected else "未连接")
+            lbl.setObjectName("muted")
+            self.player_tabs_layout.addWidget(lbl)
+            return
+
+        # "自动" tab + one tab per detected app
+        tab_specs = [("自动", "", "自动跟随当前正在播放的软件")]
+        for s in sessions:
+            icon = "▶" if s.is_playing else "⏸"
+            tip = f"{s.source_display_name} · {s.title}" if s.title else s.source_display_name
+            tab_specs.append((f"{icon} {s.source_display_name}", s.package, tip))
+
+        matched_selected = any(pkg == self._selected_package for _, pkg, _ in tab_specs)
+        active_pkg = self._selected_package if matched_selected else ""
+
+        for label, pkg, tip in tab_specs:
+            btn = QPushButton(label)
+            btn.setObjectName("sourceTab")
+            btn.setCheckable(True)
+            btn.setToolTip(tip)
+            btn.setChecked(pkg == active_pkg)
+            btn.clicked.connect(lambda _=False, p=pkg: self._on_player_tab_clicked(p))
+            self.player_tab_group.addButton(btn)
+            self.player_tabs_layout.addWidget(btn)
 
     def update_device_status(
         self,
@@ -661,54 +725,24 @@ class ControlPanelWindow(QMainWindow):
         snapshot: Optional[PlaybackSnapshot],
         all_sessions: Optional[List[PlaybackSnapshot]] = None,
     ) -> None:
-        short_badge = (
-            f"已连接 · {status.model}" if status.connected and status.model else status.summary
-        )
-        self._apply_badge_style(status.level, short_badge)
+        if status.connected:
+            mode = "Wi-Fi" if status.is_wireless else "USB"
+            short_badge = f"{status.model} · {mode}" if status.model else f"已连接 · {mode}"
+        else:
+            short_badge = status.summary
+        self._apply_badge_style(status.level, short_badge, tooltip=f"{status.summary}\n{status.detail}")
         self.conn_detail_lbl.setText(status.detail or status.summary)
 
         sessions = list(all_sessions or ([] if snapshot is None else [snapshot]))
 
-        # Rebuild player selector dropdown only when session list or states change
         sig = (
             status.connected,
             self._selected_package,
-            tuple(
-                (s.package, s.is_playing, s.title[:24])
-                for s in sessions
-            ),
+            tuple((s.package, s.is_playing, s.title[:24]) for s in sessions),
         )
         if sig != self._last_sessions_sig:
             self._last_sessions_sig = sig
-            self.player_combo.blockSignals(True)
-            self.player_combo.clear()
-            if not status.connected:
-                self.player_combo.addItem("未连接手机", "")
-            elif not sessions:
-                self.player_combo.addItem("自动跟随 · 等待打开播放器", "")
-            else:
-                top = sessions[0]
-                top_state = "播放中" if top.is_playing else "已暂停"
-                self.player_combo.addItem(
-                    f"自动跟随（{top.source_display_name} · {top_state}）", ""
-                )
-                for s in sessions:
-                    st = "▶" if s.is_playing else "⏸"
-                    short_t = (s.title[:22] + "…") if len(s.title) > 22 else s.title
-                    label = f"{st} {s.source_display_name}"
-                    if short_t:
-                        label += f" · {short_t}"
-                    self.player_combo.addItem(label, s.package)
-
-            # Restore selected package
-            target_idx = 0
-            if self._selected_package:
-                for i in range(self.player_combo.count()):
-                    if str(self.player_combo.itemData(i) or "") == self._selected_package:
-                        target_idx = i
-                        break
-            self.player_combo.setCurrentIndex(target_idx)
-            self.player_combo.blockSignals(False)
+            self._rebuild_player_tabs(status.connected, sessions)
 
         if not status.connected or snapshot is None:
             self._is_phone_playing = False
@@ -782,7 +816,7 @@ class ControlPanelWindow(QMainWindow):
 
     def update_overlay_visible(self, visible: bool) -> None:
         self._overlay_visible = visible
-        self.btn_toggle_overlay.setText("隐藏悬浮字幕" if visible else "显示悬浮字幕")
+        self.btn_toggle_overlay.setText("隐藏字幕" if visible else "显示字幕")
 
     def update_offset_display(self, offset_ms: int) -> None:
         sign = "+" if offset_ms > 0 else ""

@@ -86,14 +86,20 @@ class MediaKeyThread(QThread):
 
     finished_key = Signal(bool, str)
 
-    def __init__(self, adb_path: str, serial: str, action: str) -> None:
+    def __init__(
+        self, adb_path: str, serial: str, action: str, target_package: str = ""
+    ) -> None:
         super().__init__()
         self.adb_path = adb_path
         self.serial = serial
         self.action = action  # "pause" | "play"
+        self.target_package = target_package
 
     def run(self) -> None:
         monitor = AdbMonitor(adb_path=self.adb_path, serial=self.serial)
+        if self.target_package and self.action == "play":
+            monitor.bring_app_to_front(self.target_package, serial_override=self.serial)
+            time.sleep(0.35)
         if self.action == "pause":
             ok, msg = monitor.send_media_pause(serial_override=self.serial)
         else:
@@ -424,6 +430,7 @@ class Controller(QObject):
     def shutdown(self) -> None:
         self.tick_timer.stop()
         self._stop_full_translate()
+        self.config.save()
         self.ferroling_client.stop()
         self.adb_thread.stop()
         self.adb_thread.wait(2000)
@@ -443,12 +450,19 @@ class Controller(QObject):
         )
 
     def _send_phone_media_action(self, action: str) -> None:
+        pkg = self._selected_package or (
+            self._latest_snapshot.package if self._latest_snapshot else ""
+        )
         if self._using_ferroling():
-            pkg = self._latest_snapshot.package if self._latest_snapshot else ""
             self.ferroling_client.send_command(action, package=pkg)
             return
+        # Under ADB, if user explicitly selected a background player that isn't top session, bring it to front first
+        top_pkg = self._latest_sessions[0].package if self._latest_sessions else ""
+        need_front_pkg = pkg if (pkg and pkg != top_pkg) else ""
         serial = self._latest_status.serial if self._latest_status else self.config.adb_serial
-        worker = MediaKeyThread(self.config.adb_path, serial, action)
+        worker = MediaKeyThread(
+            self.config.adb_path, serial, action, target_package=need_front_pkg
+        )
         worker.finished_key.connect(lambda _ok, _msg: self.adb_thread.trigger_immediate_poll())
         self._track_worker(worker)
         worker.start()
@@ -817,18 +831,22 @@ class Controller(QObject):
 
     def _on_font_size_changed_from_overlay(self, _size: int) -> None:
         self.panel.sync_from_config(self.config)
+        self.config.save()
 
     def _on_bilingual_toggled(self, enabled: bool) -> None:
         self.overlay.apply_bilingual(enabled)
         self.panel.apply_focus_styles()
+        self.config.save()
         if enabled and self._last_active_idx >= 0:
             self._ensure_window_translated(self._last_active_idx)
 
     def _on_always_on_top_toggled(self, enabled: bool) -> None:
         self.overlay.apply_always_on_top(enabled)
+        self.config.save()
 
     def _on_lock_toggled(self, locked: bool) -> None:
         self.overlay.apply_locked(locked)
+        self.config.save()
 
     def _on_reset_overlay_pos(self) -> None:
         self.overlay.reset_position()
