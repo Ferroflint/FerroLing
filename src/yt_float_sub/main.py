@@ -98,8 +98,9 @@ class MediaKeyThread(QThread):
     def run(self) -> None:
         monitor = AdbMonitor(adb_path=self.adb_path, serial=self.serial)
         if self.target_package and self.action == "play":
+            monitor.send_media_pause(serial_override=self.serial)
             monitor.bring_app_to_front(self.target_package, serial_override=self.serial)
-            time.sleep(0.35)
+            time.sleep(0.45)
         if self.action == "pause":
             ok, msg = monitor.send_media_pause(serial_override=self.serial)
         else:
@@ -456,9 +457,20 @@ class Controller(QObject):
         if self._using_ferroling():
             self.ferroling_client.send_command(action, package=pkg)
             return
-        # Under ADB, if user explicitly selected a background player that isn't top session, bring it to front first
+        # Under ADB, if switching to paused YouTube while another app is playing, jump directly to its timestamp
         top_pkg = self._latest_sessions[0].package if self._latest_sessions else ""
         need_front_pkg = pkg if (pkg and pkg != top_pkg) else ""
+        if (
+            action == "play"
+            and need_front_pkg
+            and self._latest_snapshot is not None
+            and self._latest_snapshot.source_type == "youtube"
+            and self.sync_engine.video_id
+            and not self.sync_engine.video_id.startswith("music:")
+        ):
+            self._on_seek_cue(self._latest_snapshot.estimated_position_ms())
+            return
+
         serial = self._latest_status.serial if self._latest_status else self.config.adb_serial
         worker = MediaKeyThread(
             self.config.adb_path, serial, action, target_package=need_front_pkg

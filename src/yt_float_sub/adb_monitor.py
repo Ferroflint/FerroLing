@@ -523,19 +523,17 @@ class AdbMonitor:
                 return False, status.summary
             target_serial = status.serial
         sec = max(0, int(seconds))
-        url = f"https://www.youtube.com/watch?v={video_id}&t={sec}s"
+        pkg = package or "com.google.android.youtube"
+        shell_cmd = (
+            f"am start -a android.intent.action.VIEW "
+            f"-d 'https://youtu.be/{video_id}?t={sec}' -p {pkg}"
+        )
         try:
             proc = subprocess.run(
                 [
                     *self._base_cmd(serial_override=target_serial),
                     "shell",
-                    "am",
-                    "start",
-                    "-a",
-                    "android.intent.action.VIEW",
-                    "-d",
-                    url,
-                    package or "com.google.android.youtube",
+                    shell_cmd,
                 ],
                 timeout=self.timeout_sec,
                 **_subprocess_kwargs(),
