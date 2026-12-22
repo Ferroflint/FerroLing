@@ -36,9 +36,30 @@ QMainWindow, QWidget#rootWidget, QWidget#scrollContent {
     font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif;
     font-size: 13px;
 }
+QLabel {
+    color: #CBD5E1;
+    background-color: transparent;
+}
 QScrollArea {
     border: none;
     background-color: transparent;
+}
+QScrollBar:vertical {
+    background: #10151F;
+    width: 8px;
+    margin: 2px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical {
+    background: #334155;
+    min-height: 28px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #475569;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
 }
 QFrame#sidebar {
     background-color: #131823;
