@@ -20,6 +20,7 @@ from .youtube_subs import (
     extract_video_id,
     fetch_subtitles,
     search_youtube_video,
+    translate_line_fallback,
 )
 
 
@@ -144,6 +145,25 @@ class SubtitleLoadThread(QThread):
         self.finished_load.emit(result)
 
 
+class LineTranslateThread(QThread):
+    """Lightweight async translator for single subtitle lines when YouTube translation is unavailable."""
+
+    translated_ready = Signal(str, str)  # (original_text, translated_text)
+
+    def __init__(self, text: str, target_lang: str, proxy: str = "") -> None:
+        super().__init__()
+        self.text = text
+        self.target_lang = target_lang
+        self.proxy = proxy
+
+    def run(self) -> None:
+        translated = translate_line_fallback(
+            self.text, target_lang=self.target_lang, proxy=self.proxy
+        )
+        if translated:
+            self.translated_ready.emit(self.text, translated)
+
+
 class Controller(QObject):
     """Coordinates ADB state, subtitle loading, control panel, tray, and overlay."""
 
@@ -168,6 +188,10 @@ class Controller(QObject):
         self._loader: Optional[SubtitleLoadThread] = None
         self._wireless_worker: Optional[WirelessConnectThread] = None
         self._tray: Optional[QSystemTrayIcon] = None
+        self._translation_cache: dict[str, str] = {}
+        self._translating_text: str = ""
+        self._last_primary_text: str = ""
+        self._translate_worker: Optional[LineTranslateThread] = None
 
         self._setup_tray()
         self._connect_signals()
@@ -322,7 +346,36 @@ class Controller(QObject):
         self.panel.update_playback_time(pos_ms, snap.is_playing)
         if self.sync_engine.primary is not None:
             primary_text, secondary_text = self.sync_engine.get_subtitles_at(pos_ms)
+            self._last_primary_text = primary_text
+            if (
+                not secondary_text
+                and primary_text
+                and self.config.show_bilingual
+                and self.config.secondary_lang
+                and self.config.secondary_lang.lower() != "none"
+                and self.sync_engine.secondary is None
+            ):
+                cached = self._translation_cache.get(primary_text)
+                if cached is not None:
+                    secondary_text = cached
+                elif primary_text != self._translating_text:
+                    self._translating_text = primary_text
+                    worker = LineTranslateThread(
+                        primary_text,
+                        target_lang=self.config.secondary_lang,
+                        proxy=self.config.proxy,
+                    )
+                    worker.translated_ready.connect(self._on_line_translated)
+                    self._translate_worker = worker
+                    worker.start()
             self.overlay.set_subtitles(primary_text, secondary_text)
+
+    def _on_line_translated(self, original: str, translated: str) -> None:
+        if len(self._translation_cache) > 500:
+            self._translation_cache.clear()
+        self._translation_cache[original] = translated
+        if original == self._last_primary_text and self.config.show_bilingual:
+            self.overlay.set_subtitles(original, translated)
 
     # --- Subtitle loading ---
 

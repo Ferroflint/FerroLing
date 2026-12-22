@@ -7,6 +7,9 @@ import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import List, Optional, Tuple
+from urllib.parse import quote
+
+import requests
 
 from .sync_engine import SubtitleCue, SubtitleTrack
 
@@ -198,12 +201,27 @@ def _pick_secondary_transcript(transcript_list, primary_transcript, secondary_la
             ):
                 return t
 
-    # 2. Fallback to YouTube's built-in subtitle translation
+    # 2. Fallback to YouTube's built-in subtitle translation (with language aliases)
     if primary_transcript and getattr(primary_transcript, "is_translatable", False):
-        try:
-            return primary_transcript.translate(secondary_lang)
-        except Exception:
-            return None
+        candidates = [secondary_lang]
+        low = secondary_lang.lower()
+        if low in ("zh-hans", "zh-cn", "zh"):
+            candidates = ["zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW"]
+        elif low in ("zh-hant", "zh-tw"):
+            candidates = ["zh-Hant", "zh-TW", "zh-Hans", "zh"]
+
+        avail = {
+            getattr(lang, "language_code", "").lower(): getattr(lang, "language_code", "")
+            for lang in getattr(primary_transcript, "translation_languages", [])
+        }
+        for cand in candidates:
+            target = avail.get(cand.lower(), cand)
+            if avail and cand.lower() not in avail:
+                continue
+            try:
+                return primary_transcript.translate(target)
+            except Exception:
+                continue
 
     return None
 
@@ -272,6 +290,8 @@ def fetch_subtitles(
     lang_info = primary_track.language
     if secondary_track:
         lang_info += f" + {secondary_track.language}"
+    elif show_bilingual and secondary_lang and secondary_lang.lower() != "none":
+        lang_info += f" + 实时翻译({secondary_lang})"
 
     return SubtitleFetchResult(
         video_id=video_id,
@@ -280,3 +300,39 @@ def fetch_subtitles(
         secondary=secondary_track,
         message=f"字幕已就绪 ({lang_info})",
     )
+
+
+def translate_line_fallback(
+    text: str, target_lang: str = "zh-Hans", proxy: str = ""
+) -> str:
+    """Lightweight single-line translation fallback when YouTube translation is blocked."""
+    cleaned = text.strip()
+    if not cleaned or not target_lang or target_lang.lower() == "none":
+        return ""
+
+    tl = target_lang
+    if tl.lower() == "zh-hans":
+        tl = "zh-CN"
+    elif tl.lower() == "zh-hant":
+        tl = "zh-TW"
+
+    url = (
+        "https://translate.googleapis.com/translate_a/single"
+        f"?client=gtx&sl=auto&tl={quote(tl)}&dt=t&q={quote(cleaned)}"
+    )
+    effective_proxy = (
+        proxy.strip()
+        or os.environ.get("HTTPS_PROXY", "")
+        or os.environ.get("HTTP_PROXY", "")
+    )
+    proxies = {"http": effective_proxy, "https": effective_proxy} if effective_proxy else None
+    try:
+        resp = requests.get(url, timeout=4.0, proxies=proxies)
+        if resp.status_code != 200:
+            return ""
+        data = resp.json()
+        if isinstance(data, list) and data and isinstance(data[0], list):
+            return "".join(part[0] for part in data[0] if part and part[0]).strip()
+    except Exception:
+        return ""
+    return ""

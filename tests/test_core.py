@@ -76,6 +76,44 @@ R3CT501ABCD            device usb:1-2 product:dm3q model:SM_S918B device:dm3q tr
         self.assertEqual(devices[0], ("R3CT501ABCD", "device", "SM S918B"))
         self.assertEqual(devices[1], ("192.168.1.88:5555", "unauthorized", ""))
 
+    def test_parse_real_android_with_tag_prefix(self) -> None:
+        real_dump = """
+  Sessions Stack - have 1 sessions:
+    YouTube playerlib com.google.android.youtube/YouTube playerlib/5 (userId=0)
+      ownerPid=831, ownerUid=10467, userId=0
+      package=com.google.android.youtube
+      active=true
+      state=PlaybackState {state=PAUSED(2), position=2964190, buffered position=0, speed=1.0, updated=121480036, actions=8615}
+      metadata: size=7, description=Change Your Brain: Neuroscientist Dr. Andrew Huberman | Rich Roll Podcast, Rich Roll, Rich Roll
+"""
+        snap = parse_media_session_dump(real_dump, now_monotonic=10.0)
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        self.assertEqual(snap.package, "com.google.android.youtube")
+        self.assertEqual(
+            snap.title,
+            "Change Your Brain: Neuroscientist Dr. Andrew Huberman | Rich Roll Podcast",
+        )
+        self.assertEqual(snap.artist, "Rich Roll")
+        self.assertEqual(snap.position_ms, 2964190)
+        self.assertFalse(snap.is_playing)
+
+    def test_parse_playing_advances_position_using_uptime(self) -> None:
+        dump = """
+YT_FLOAT_SUB_UPTIME_MS=122015880
+  Sessions Stack - have 1 sessions:
+    YouTube playerlib com.google.android.youtube/YouTube playerlib/5 (userId=0)
+      package=com.google.android.youtube
+      active=true
+      state=PlaybackState {state=PLAYING(3), position=10000, speed=1.5, updated=122005880}
+      metadata: size=5, description=Demo Video, Demo Channel, null
+"""
+        snap = parse_media_session_dump(dump, now_monotonic=10.0)
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        # (122015880 - 122005880) * 1.5 = 15000ms => 10000 + 15000 = 25000ms
+        self.assertEqual(snap.position_ms, 25000)
+
 
 class TestVideoIdExtraction(unittest.TestCase):
     def test_extract_various_formats(self) -> None:

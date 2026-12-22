@@ -121,6 +121,7 @@ def parse_media_session_dump(
     dump_text: str,
     packages: Iterable[str] = DEFAULT_YOUTUBE_PACKAGES,
     now_monotonic: Optional[float] = None,
+    phone_uptime_ms: Optional[int] = None,
 ) -> Optional[PlaybackSnapshot]:
     """Parse `adb shell dumpsys media_session` output and extract YouTube playback state."""
     pkg_set = {p.strip() for p in packages if p.strip()}
@@ -129,12 +130,20 @@ def parse_media_session_dump(
 
     fetched_at = time.monotonic() if now_monotonic is None else now_monotonic
 
+    # Extract optional prepended uptime marker from combined adb shell call
+    if phone_uptime_ms is None:
+        up_m = re.search(r"YT_FLOAT_SUB_UPTIME_MS=(\d+)", dump_text)
+        if up_m:
+            phone_uptime_ms = int(up_m.group(1))
+
     lines = dump_text.splitlines()
     blocks: List[Tuple[str, List[str]]] = []
     current_pkg: Optional[str] = None
     current_lines: List[str] = []
 
-    header_re = re.compile(r"^\s{2,6}([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/[^\s]+")
+    header_re = re.compile(
+        r"^\s{2,8}(?:.*?\s)?([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/[^\n]*\(userId=\d+\)"
+    )
     pkg_line_re = re.compile(r"\bpackage=([a-zA-Z0-9_.]+)")
 
     for line in lines:
@@ -178,6 +187,7 @@ def parse_media_session_dump(
         state_m = re.search(r"\bstate=([^,\}]+)", pb_body)
         pos_m = re.search(r"\bposition=(-?\d+)", pb_body)
         speed_m = re.search(r"\bspeed=([0-9.]+)", pb_body)
+        updated_m = re.search(r"\bupdated=(\d+)", pb_body)
 
         if not state_m or not pos_m:
             continue
@@ -185,6 +195,16 @@ def parse_media_session_dump(
         state_code = _parse_state_code(state_m.group(1))
         position_ms = max(0, int(pos_m.group(1)))
         speed = float(speed_m.group(1)) if speed_m else 1.0
+        is_playing = state_code == STATE_PLAYING
+
+        # Android PlaybackState.position is a snapshot at `updated` (elapsedRealtime ms).
+        # Advance it to current device uptime while playing.
+        if is_playing and phone_uptime_ms is not None and updated_m:
+            updated_ms = int(updated_m.group(1))
+            delta_ms = phone_uptime_ms - updated_ms
+            if 0 < delta_ms < 12 * 3600 * 1000:
+                rate = speed if speed > 0 else 1.0
+                position_ms = max(0, int(position_ms + delta_ms * rate))
 
         title = ""
         artist = ""
@@ -203,7 +223,6 @@ def parse_media_session_dump(
         if title.lower() == "null":
             title = ""
 
-        is_playing = state_code == STATE_PLAYING
         snapshot = PlaybackSnapshot(
             package=pkg,
             title=title,
@@ -388,12 +407,15 @@ class AdbMonitor:
             return None, status
 
         try:
+            shell_cmd = (
+                "echo \"YT_FLOAT_SUB_UPTIME_MS=$(awk '{print int($1*1000)}' /proc/uptime)\"; "
+                "dumpsys media_session"
+            )
             proc = subprocess.run(
                 [
                     *self._base_cmd(serial_override=status.serial),
                     "shell",
-                    "dumpsys",
-                    "media_session",
+                    shell_cmd,
                 ],
                 timeout=self.timeout_sec,
                 **_subprocess_kwargs(),
