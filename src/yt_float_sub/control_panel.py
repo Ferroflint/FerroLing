@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QSplitter,
+    QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
     QVBoxLayout,
@@ -367,7 +368,7 @@ class TranscriptItemDelegate(QStyledItemDelegate):
 
         rect = option.rect.adjusted(4, 3, -4, -3)
         is_active = bool(index.data(ROLE_ACTIVE))
-        is_selected = bool(option.state & QStyleOptionViewItem.StateFlag.State_Selected)
+        is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
 
         path = QPainterPath()
         path.addRoundedRect(rect, 10, 10)
