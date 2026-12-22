@@ -24,8 +24,8 @@
 ### 方式一：直接运行源码
 
 ```powershell
-git clone <你的仓库地址>
-cd yt-float-sub
+git clone https://github.com/Ferroflint/FerroLing.git
+cd FerroLing
 python -m venv .venv
 .\.venv\Scripts\activate
 pip install -r requirements.txt

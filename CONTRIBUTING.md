@@ -6,8 +6,8 @@
 
 ### 桌面端（Python 3.10+）
 ```bash
-git clone <你的仓库地址>
-cd yt-float-sub
+git clone https://github.com/Ferroflint/FerroLing.git
+cd FerroLing
 python -m venv .venv
 # Windows:
 .\.venv\Scripts\activate
