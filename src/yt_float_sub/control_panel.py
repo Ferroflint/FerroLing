@@ -1,50 +1,22 @@
-"""Modern dual-pane dark control panel with live connection status, settings, and full bilingual transcript."""
+"""Modern 3-view main window: Focus Subtitle Home, Full Transcript, and Dedicated Settings."""
 
 from __future__ import annotations
 
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import (
-    QAbstractListModel,
-    QModelIndex,
-    QRect,
-    QSize,
-    Qt,
-    Signal,
-)
-from PySide6.QtGui import (
-    QColor,
-    QFont,
-    QFontMetrics,
-    QIcon,
-    QLinearGradient,
-    QPainter,
-    QPainterPath,
-    QPen,
-    QPixmap,
-)
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QApplication,
-    QCheckBox,
-    QComboBox,
-    QFileDialog,
+    QButtonGroup,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
-    QLineEdit,
-    QListView,
     QMainWindow,
     QMessageBox,
     QPushButton,
-    QScrollArea,
-    QSlider,
-    QSplitter,
-    QStyle,
-    QStyledItemDelegate,
-    QStyleOptionViewItem,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -52,64 +24,70 @@ from PySide6.QtWidgets import (
 from .adb_monitor import DeviceStatus, PlaybackSnapshot
 from .config import AppConfig
 from .overlay_ui import format_ms
+from .settings_view import SettingsView
 from .sync_engine import SubtitleCue
-
-
-PRIMARY_LANG_OPTIONS = [
-    ("自动识别（推荐）", "auto"),
-    ("英语 (en)", "en"),
-    ("日语 (ja)", "ja"),
-    ("韩语 (ko)", "ko"),
-    ("简体中文 (zh-Hans)", "zh-Hans"),
-    ("法语 (fr)", "fr"),
-    ("德语 (de)", "de"),
-    ("西班牙语 (es)", "es"),
-]
-
-SECONDARY_LANG_OPTIONS = [
-    ("简体中文 (zh-Hans)", "zh-Hans"),
-    ("繁体中文 (zh-Hant)", "zh-Hant"),
-    ("英语 (en)", "en"),
-    ("日语 (ja)", "ja"),
-    ("关闭副字幕", "none"),
-]
+from .transcript_view import TranscriptView
 
 
 APP_STYLESHEET = """
-QMainWindow, QWidget#scrollContent, QWidget#rootWidget {
-    background-color: #0F131A;
+QMainWindow, QWidget#rootWidget, QWidget#scrollContent {
+    background-color: #0E1219;
     color: #E6EDF7;
     font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif;
     font-size: 13px;
 }
 QScrollArea {
     border: none;
-    background-color: #0F131A;
+    background-color: transparent;
 }
-QSplitter::handle {
-    background-color: #1E2635;
-    width: 2px;
+QFrame#sidebar {
+    background-color: #131823;
+    border-right: 1px solid #202838;
+}
+QFrame#topbar {
+    background-color: #131823;
+    border-bottom: 1px solid #202838;
 }
 QFrame#card {
     background-color: #171D28;
     border: 1px solid #252E3E;
     border-radius: 14px;
 }
+QFrame#focusCard {
+    background-color: #141A24;
+    border: 1px solid #232D3F;
+    border-radius: 18px;
+}
 QListView#transcriptView {
-    background-color: #121721;
+    background-color: #111620;
     border: 1px solid #232C3D;
     border-radius: 10px;
     outline: none;
     padding: 4px;
 }
+QPushButton#navBtn {
+    background-color: transparent;
+    color: #94A3B8;
+    border: none;
+    border-radius: 10px;
+    padding: 11px 14px;
+    text-align: left;
+    font-size: 13px;
+    font-weight: 600;
+}
+QPushButton#navBtn:hover {
+    background-color: #1C2434;
+    color: #E2E8F0;
+}
+QPushButton#navBtn:checked {
+    background-color: rgba(59, 130, 246, 0.2);
+    color: #93C5FD;
+    border-left: 3px solid #3B82F6;
+}
 QLabel#appTitle {
-    font-size: 19px;
+    font-size: 17px;
     font-weight: 700;
     color: #FFFFFF;
-}
-QLabel#appSubtitle {
-    font-size: 12px;
-    color: #8B98B0;
 }
 QLabel#cardTitle {
     font-size: 14px;
@@ -121,14 +99,9 @@ QLabel#muted {
     font-size: 12px;
 }
 QLabel#videoTitle {
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 600;
-    color: #FFFFFF;
-}
-QLabel#statusSummary {
-    font-size: 14px;
-    font-weight: 600;
-    color: #F4F7FC;
+    color: #E2E8F0;
 }
 QLineEdit, QComboBox {
     background-color: #10151F;
@@ -245,214 +218,33 @@ def create_app_icon() -> QIcon:
     return QIcon(pixmap)
 
 
-# --- High-performance full-transcript model & delegate ---
-
-ROLE_TIME = Qt.ItemDataRole.UserRole + 1
-ROLE_PRIMARY = Qt.ItemDataRole.UserRole + 2
-ROLE_SECONDARY = Qt.ItemDataRole.UserRole + 3
-ROLE_ACTIVE = Qt.ItemDataRole.UserRole + 4
-
-
-class TranscriptListModel(QAbstractListModel):
-    """Stores full video cues and per-index translations for smooth 3000+ item rendering."""
-
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
-        self._cues: List[SubtitleCue] = []
-        self._translations: Dict[int, str] = {}
-        self._active_index: int = -1
-
-    def rowCount(self, parent=QModelIndex()) -> int:  # noqa: N802
-        return 0 if parent.isValid() else len(self._cues)
-
-    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
-        if not index.isValid() or not (0 <= index.row() < len(self._cues)):
-            return None
-        row = index.row()
-        cue = self._cues[row]
-        if role == ROLE_TIME:
-            return format_ms(cue.start_ms)
-        if role == ROLE_PRIMARY:
-            return cue.text
-        if role == ROLE_SECONDARY:
-            return self._translations.get(row, "")
-        if role == ROLE_ACTIVE:
-            return row == self._active_index
-        if role == Qt.ItemDataRole.DisplayRole:
-            tr = self._translations.get(row, "")
-            return f"{cue.text}\n{tr}" if tr else cue.text
-        return None
-
-    def set_cues(
-        self, cues: List[SubtitleCue], initial_translations: Optional[Dict[int, str]] = None
-    ) -> None:
-        self.beginResetModel()
-        self._cues = list(cues)
-        self._translations = dict(initial_translations or {})
-        self._active_index = -1
-        self.endResetModel()
-
-    def update_translations(self, updates: Dict[int, str]) -> None:
-        if not updates:
-            return
-        min_r = len(self._cues)
-        max_r = -1
-        for idx, text in updates.items():
-            if 0 <= idx < len(self._cues):
-                self._translations[idx] = text
-                if idx < min_r:
-                    min_r = idx
-                if idx > max_r:
-                    max_r = idx
-        if max_r >= min_r:
-            self.dataChanged.emit(self.index(min_r), self.index(max_r))
-
-    def set_active_index(self, new_index: int) -> bool:
-        if new_index == self._active_index:
-            return False
-        old = self._active_index
-        self._active_index = new_index
-        if 0 <= old < len(self._cues):
-            self.dataChanged.emit(self.index(old), self.index(old))
-        if 0 <= new_index < len(self._cues):
-            self.dataChanged.emit(self.index(new_index), self.index(new_index))
-        return True
-
-    def translated_count(self) -> int:
-        return sum(1 for v in self._translations.values() if v.strip())
-
-    def export_full_text(self) -> str:
-        blocks: List[str] = []
-        for idx, cue in enumerate(self._cues):
-            ts = format_ms(cue.start_ms)
-            tr = self._translations.get(idx, "").strip()
-            if tr:
-                blocks.append(f"[{ts}]\n{cue.text}\n{tr}")
-            else:
-                blocks.append(f"[{ts}]\n{cue.text}")
-        return "\n\n".join(blocks)
-
-
-class TranscriptItemDelegate(QStyledItemDelegate):
-    """Renders each cue cleanly: timestamp + English paragraph + Chinese paragraph."""
-
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
-        self.time_font = QFont("Consolas", 10)
-        self.time_font.setBold(True)
-        self.en_font = QFont("Microsoft YaHei UI", 12)
-        self.zh_font = QFont("Microsoft YaHei UI", 11)
-
-    def _text_rect_height(self, font: QFont, text: str, width: int) -> int:
-        if not text:
-            return 0
-        fm = QFontMetrics(font)
-        rect = fm.boundingRect(
-            0, 0, max(120, width), 1000, Qt.TextFlag.TextWordWrap, text
-        )
-        return rect.height()
-
-    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
-        avail_w = max(240, option.rect.width() - 92)
-        en_text = index.data(ROLE_PRIMARY) or ""
-        zh_text = index.data(ROLE_SECONDARY) or ""
-
-        en_h = self._text_rect_height(self.en_font, en_text, avail_w)
-        zh_h = self._text_rect_height(self.zh_font, zh_text, avail_w)
-        total_h = 18 + en_h + (6 + zh_h if zh_h else 0) + 10
-        return QSize(option.rect.width(), max(52, total_h))
-
-    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        rect = option.rect.adjusted(4, 3, -4, -3)
-        is_active = bool(index.data(ROLE_ACTIVE))
-        is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
-
-        path = QPainterPath()
-        path.addRoundedRect(rect, 10, 10)
-
-        if is_active:
-            painter.fillPath(path, QColor(37, 99, 235, 58))
-            painter.setPen(QPen(QColor(59, 130, 246, 180), 1.2))
-            painter.drawPath(path)
-            # Left accent bar
-            bar = QRect(rect.left() + 2, rect.top() + 8, 4, rect.height() - 16)
-            painter.fillRect(bar, QColor("#3B82F6"))
-        elif is_selected:
-            painter.fillPath(path, QColor(30, 41, 59, 170))
-        else:
-            painter.fillPath(path, QColor(23, 29, 40, 190))
-
-        ts = index.data(ROLE_TIME) or ""
-        en_text = index.data(ROLE_PRIMARY) or ""
-        zh_text = index.data(ROLE_SECONDARY) or ""
-
-        # Timestamp column
-        painter.setFont(self.time_font)
-        painter.setPen(QColor("#93C5FD") if is_active else QColor("#64748B"))
-        ts_rect = QRect(rect.left() + 14, rect.top() + 10, 56, 22)
-        painter.drawText(ts_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, ts)
-
-        # Text column
-        text_left = rect.left() + 74
-        text_w = max(120, rect.right() - text_left - 12)
-        y = rect.top() + 9
-
-        painter.setFont(self.en_font)
-        painter.setPen(QColor("#FFFFFF") if is_active else QColor("#E2E8F0"))
-        en_h = self._text_rect_height(self.en_font, en_text, text_w)
-        painter.drawText(
-            QRect(text_left, y, text_w, en_h + 4),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
-            en_text,
-        )
-        y += en_h + 6
-
-        if zh_text:
-            painter.setFont(self.zh_font)
-            painter.setPen(QColor("#FFE082") if is_active else QColor("#CBD5E1"))
-            zh_h = self._text_rect_height(self.zh_font, zh_text, text_w)
-            painter.drawText(
-                QRect(text_left, y, text_w, zh_h + 4),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
-                zh_text,
-            )
-
-        painter.restore()
-
-
 class ControlPanelWindow(QMainWindow):
-    """Dual-pane dashboard: left control & settings, right full bilingual transcript."""
+    """Three-view desktop window: Focus Subtitle Home / Full Transcript / Settings."""
 
     refresh_connection_requested = Signal()
-    wireless_connect_requested = Signal(str)
     toggle_overlay_requested = Signal()
-    reset_overlay_position_requested = Signal()
+    toggle_phone_play_pause_requested = Signal()
     manual_url_submitted = Signal(str)
     offset_changed = Signal(int)
-    font_size_changed = Signal(int)
-    text_opacity_changed = Signal(float)
-    bilingual_toggled = Signal(bool)
-    always_on_top_toggled = Signal(bool)
-    lock_toggled = Signal(bool)
-    settings_applied = Signal(str, str, str, str)
-    translate_full_requested = Signal()
 
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
         self.config = config
         self._overlay_visible = True
         self._minimize_to_tray = False
+        self._is_phone_playing = False
+        self._current_en = ""
+        self._current_zh = ""
 
         self.setWindowTitle("YT Float Sub · 安卓 YouTube 悬浮字幕")
         self.setWindowIcon(create_app_icon())
-        self.resize(1120, 760)
-        self.setMinimumSize(860, 600)
+        self.resize(1020, 680)
+        self.setMinimumSize(780, 540)
         self.setStyleSheet(APP_STYLESHEET)
 
-        self.transcript_model = TranscriptListModel(self)
+        self.transcript_view = TranscriptView(self)
+        self.settings_view = SettingsView(config, self)
+
         self._build_ui()
         self.sync_from_config(config)
 
@@ -460,370 +252,249 @@ class ControlPanelWindow(QMainWindow):
         self._minimize_to_tray = enabled
 
     def _build_ui(self) -> None:
-        central = QWidget(self)
-        central.setObjectName("rootWidget")
-        self.setCentralWidget(central)
+        root_widget = QWidget(self)
+        root_widget.setObjectName("rootWidget")
+        self.setCentralWidget(root_widget)
 
-        outer = QVBoxLayout(central)
-        outer.setContentsMargins(16, 14, 16, 14)
-        outer.setSpacing(12)
+        shell = QHBoxLayout(root_widget)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
 
-        # --- Top Header ---
-        header = QHBoxLayout()
-        header.setSpacing(10)
+        # --- Left Navigation Sidebar ---
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(180)
+        side_layout = QVBoxLayout(sidebar)
+        side_layout.setContentsMargins(12, 18, 12, 16)
+        side_layout.setSpacing(8)
 
-        title_col = QVBoxLayout()
-        title_col.setSpacing(2)
-        title_lbl = QLabel("YT Float Sub")
-        title_lbl.setObjectName("appTitle")
-        sub_lbl = QLabel("手机 YouTube 官方 App 实时同步悬浮字幕 · 左键拖动 · 滚轮调字号 · 点词复制 · 右键隐藏")
-        sub_lbl.setObjectName("appSubtitle")
-        title_col.addWidget(title_lbl)
-        title_col.addWidget(sub_lbl)
-        header.addLayout(title_col, stretch=1)
+        brand = QLabel("YT Float Sub")
+        brand.setObjectName("appTitle")
+        brand.setContentsMargins(8, 0, 0, 8)
+        side_layout.addWidget(brand)
+
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+
+        self.btn_nav_focus = self._make_nav_btn("专注字幕", 0)
+        self.btn_nav_full = self._make_nav_btn("全文字幕", 1)
+        self.btn_nav_settings = self._make_nav_btn("偏好设置", 2)
+
+        side_layout.addWidget(self.btn_nav_focus)
+        side_layout.addWidget(self.btn_nav_full)
+        side_layout.addWidget(self.btn_nav_settings)
+        side_layout.addStretch()
+
+        # Sidebar bottom quick status & gesture guide
+        guide = QLabel(
+            "悬浮窗快捷键\n"
+            "· 左键拖动位置\n"
+            "· 滚轮调节字号\n"
+            "· 点词一键复制\n"
+            "· 右键隐藏并暂停"
+        )
+        guide.setObjectName("muted")
+        guide.setStyleSheet(
+            "color: #64748B; font-size: 11px; line-height: 1.5; "
+            "background: #10151F; border: 1px solid #1F2937; border-radius: 10px; padding: 10px;"
+        )
+        side_layout.addWidget(guide)
+
+        shell.addWidget(sidebar)
+
+        # --- Right Main Content Area ---
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(0)
+
+        # Global Top Status Bar
+        topbar = QFrame()
+        topbar.setObjectName("topbar")
+        topbar.setFixedHeight(56)
+        top_layout = QHBoxLayout(topbar)
+        top_layout.setContentsMargins(18, 0, 18, 0)
+        top_layout.setSpacing(10)
 
         self.conn_badge = QLabel("● 正在检测设备...")
-        self.conn_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.addWidget(self.conn_badge, alignment=Qt.AlignmentFlag.AlignVCenter)
-        outer.addLayout(header)
+        top_layout.addWidget(self.conn_badge)
 
-        # --- Dual-Pane Splitter ---
-        splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        outer.addWidget(splitter, stretch=1)
-
-        # Left pane (scrollable controls)
-        left_scroll = QScrollArea()
-        left_scroll.setWidgetResizable(True)
-        left_scroll.setMinimumWidth(410)
-        left_scroll.setMaximumWidth(500)
-
-        left_container = QWidget()
-        left_container.setObjectName("scrollContent")
-        left_scroll.setWidget(left_container)
-
-        left_col = QVBoxLayout(left_container)
-        left_col.setContentsMargins(0, 0, 10, 0)
-        left_col.setSpacing(12)
-
-        left_col.addWidget(self._build_connection_card())
-        left_col.addWidget(self._build_playback_card())
-        left_col.addWidget(self._build_settings_card())
-        left_col.addStretch()
-
-        splitter.addWidget(left_scroll)
-
-        # Right pane (full bilingual transcript)
-        right_card = self._build_transcript_card()
-        splitter.addWidget(right_card)
-        splitter.setSizes([440, 650])
-
-        self._apply_badge_style("warning", "正在检测设备...")
-
-    def _build_connection_card(self) -> QFrame:
-        card = QFrame()
-        card.setObjectName("card")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(15, 13, 15, 13)
-        layout.setSpacing(9)
-
-        head = QHBoxLayout()
-        t = QLabel("设备连接状态")
-        t.setObjectName("cardTitle")
-        head.addWidget(t)
-        head.addStretch()
         self.yt_app_badge = QLabel("YouTube 未检测")
         self.yt_app_badge.setObjectName("muted")
-        head.addWidget(self.yt_app_badge)
-        layout.addLayout(head)
+        top_layout.addWidget(self.yt_app_badge)
 
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        self.status_dot = QLabel("●")
-        self.status_dot.setStyleSheet("font-size: 18px; color: #F59E0B;")
-        row.addWidget(self.status_dot, alignment=Qt.AlignmentFlag.AlignTop)
+        top_layout.addStretch()
 
-        col = QVBoxLayout()
-        col.setSpacing(2)
-        self.conn_summary_lbl = QLabel("正在搜索安卓手机...")
-        self.conn_summary_lbl.setObjectName("statusSummary")
-        self.conn_detail_lbl = QLabel("请通过 USB 连接手机并开启「USB 调试」，或使用无线 ADB。")
-        self.conn_detail_lbl.setObjectName("muted")
-        self.conn_detail_lbl.setWordWrap(True)
-        col.addWidget(self.conn_summary_lbl)
-        col.addWidget(self.conn_detail_lbl)
-        row.addLayout(col, stretch=1)
-        layout.addLayout(row)
-
-        actions = QHBoxLayout()
-        actions.setSpacing(7)
-        btn_refresh = QPushButton("刷新检测")
+        btn_refresh = QPushButton("刷新连接")
         btn_refresh.clicked.connect(self.refresh_connection_requested.emit)
-        actions.addWidget(btn_refresh)
-
-        btn_wireless = QPushButton("无线 ADB")
-        btn_wireless.setObjectName("accentBtn")
-        btn_wireless.clicked.connect(self._prompt_wireless_connect)
-        actions.addWidget(btn_wireless)
-
-        actions.addStretch()
+        top_layout.addWidget(btn_refresh)
 
         self.btn_toggle_overlay = QPushButton("隐藏悬浮字幕")
         self.btn_toggle_overlay.setObjectName("primaryBtn")
         self.btn_toggle_overlay.clicked.connect(self.toggle_overlay_requested.emit)
-        actions.addWidget(self.btn_toggle_overlay)
-        layout.addLayout(actions)
-        return card
+        top_layout.addWidget(self.btn_toggle_overlay)
 
-    def _build_playback_card(self) -> QFrame:
-        card = QFrame()
-        card.setObjectName("card")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(15, 13, 15, 13)
-        layout.setSpacing(9)
+        right_col.addWidget(topbar)
 
-        head = QHBoxLayout()
-        t = QLabel("当前播放与微调")
-        t.setObjectName("cardTitle")
-        head.addWidget(t)
-        head.addStretch()
-        self.play_time_lbl = QLabel("⏸ 00:00")
-        self.play_time_lbl.setStyleSheet("color: #93C5FD; font-weight: 700; font-size: 13px;")
-        head.addWidget(self.play_time_lbl)
-        layout.addLayout(head)
+        # Stacked Views
+        self.stack = QStackedWidget()
+        self.stack.setContentsMargins(18, 16, 18, 16)
+        self.focus_view = self._build_focus_view()
+        self.stack.addWidget(self.focus_view)
+        self.stack.addWidget(self.transcript_view)
+        self.stack.addWidget(self.settings_view)
+        right_col.addWidget(self.stack, stretch=1)
 
+        shell.addLayout(right_col, stretch=1)
+
+        self.btn_nav_focus.setChecked(True)
+        self.stack.setCurrentIndex(0)
+        self._apply_badge_style("warning", "正在检测设备...")
+
+    def _make_nav_btn(self, text: str, page_index: int) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setObjectName("navBtn")
+        btn.setCheckable(True)
+        btn.clicked.connect(lambda: self.stack.setCurrentIndex(page_index))
+        self.nav_group.addButton(btn, page_index)
+        return btn
+
+    def _build_focus_view(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+
+        # Focused Subtitle Display Card
+        focus_card = QFrame()
+        focus_card.setObjectName("focusCard")
+        fc_layout = QVBoxLayout(focus_card)
+        fc_layout.setContentsMargins(32, 24, 32, 24)
+        fc_layout.setSpacing(16)
+
+        # Top micro row inside focus card
+        meta_row = QHBoxLayout()
+        self.sub_status_lbl = QLabel("在手机 YouTube 官方 App 打开任意视频后将自动同步")
+        self.sub_status_lbl.setObjectName("muted")
+        meta_row.addWidget(self.sub_status_lbl, stretch=1)
+
+        self.btn_copy_current = QPushButton("复制当前句")
+        self.btn_copy_current.setStyleSheet("padding: 4px 10px; font-size: 11px;")
+        self.btn_copy_current.clicked.connect(self._copy_current_focus)
+        meta_row.addWidget(self.btn_copy_current)
+        fc_layout.addLayout(meta_row)
+
+        fc_layout.addStretch(1)
+
+        # Previous cue (dimmed context)
+        self.prev_lbl = QLabel("")
+        self.prev_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.prev_lbl.setWordWrap(True)
+        self.prev_lbl.setStyleSheet("color: rgba(148, 163, 184, 130); font-size: 14px;")
+        fc_layout.addWidget(self.prev_lbl)
+
+        # Current primary subtitle (selectable, large, centered)
+        self.cur_primary_lbl = QLabel("等待手机播放 YouTube 视频...")
+        self.cur_primary_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cur_primary_lbl.setWordWrap(True)
+        self.cur_primary_lbl.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        fc_layout.addWidget(self.cur_primary_lbl)
+
+        # Current secondary subtitle (translated, selectable)
+        self.cur_secondary_lbl = QLabel("")
+        self.cur_secondary_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cur_secondary_lbl.setWordWrap(True)
+        self.cur_secondary_lbl.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        fc_layout.addWidget(self.cur_secondary_lbl)
+
+        # Next cue (dimmed context)
+        self.next_lbl = QLabel("")
+        self.next_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.next_lbl.setWordWrap(True)
+        self.next_lbl.setStyleSheet("color: rgba(148, 163, 184, 130); font-size: 14px;")
+        fc_layout.addWidget(self.next_lbl)
+
+        fc_layout.addStretch(1)
+        layout.addWidget(focus_card, stretch=1)
+
+        # Compact Bottom Playback Control Bar
+        bar = QFrame()
+        bar.setObjectName("card")
+        bar_layout = QHBoxLayout(bar)
+        bar_layout.setContentsMargins(16, 12, 16, 12)
+        bar_layout.setSpacing(10)
+
+        info_col = QVBoxLayout()
+        info_col.setSpacing(2)
         self.video_title_lbl = QLabel("尚未检测到播放中的 YouTube 视频")
         self.video_title_lbl.setObjectName("videoTitle")
-        self.video_title_lbl.setWordWrap(True)
-        layout.addWidget(self.video_title_lbl)
+        self.conn_detail_lbl = QLabel("连接安卓手机并开启 USB 调试即可开始")
+        self.conn_detail_lbl.setObjectName("muted")
+        info_col.addWidget(self.video_title_lbl)
+        info_col.addWidget(self.conn_detail_lbl)
+        bar_layout.addLayout(info_col, stretch=1)
 
-        self.sub_status_lbl = QLabel("在手机 YouTube 官方 App 打开任意视频后自动匹配")
-        self.sub_status_lbl.setObjectName("muted")
-        self.sub_status_lbl.setWordWrap(True)
-        layout.addWidget(self.sub_status_lbl)
+        self.play_time_lbl = QLabel("⏸ 00:00")
+        self.play_time_lbl.setStyleSheet(
+            "color: #93C5FD; font-weight: 700; font-size: 14px; padding: 0 6px;"
+        )
+        bar_layout.addWidget(self.play_time_lbl)
 
-        url_row = QHBoxLayout()
-        url_row.setSpacing(6)
-        self.url_input = QLineEdit()
-        self.url_input.setPlaceholderText("粘贴 YouTube 链接或 Video ID 手动加载...")
-        self.url_input.returnPressed.connect(self._submit_manual_url)
-        url_row.addWidget(self.url_input, stretch=1)
-
-        btn_load = QPushButton("加载")
-        btn_load.clicked.connect(self._submit_manual_url)
-        url_row.addWidget(btn_load)
-
-        btn_auto = QPushButton("自动")
-        btn_auto.setToolTip("恢复自动匹配手机当前视频")
-        btn_auto.clicked.connect(self._clear_manual_url)
-        url_row.addWidget(btn_auto)
-        layout.addLayout(url_row)
-
-        offset_row = QHBoxLayout()
-        offset_row.setSpacing(6)
-        lbl = QLabel("时间微调:")
-        lbl.setObjectName("muted")
-        offset_row.addWidget(lbl)
+        self.btn_phone_play_pause = QPushButton("播放 / 暂停")
+        self.btn_phone_play_pause.setObjectName("accentBtn")
+        self.btn_phone_play_pause.clicked.connect(self.toggle_phone_play_pause_requested.emit)
+        bar_layout.addWidget(self.btn_phone_play_pause)
 
         btn_m = QPushButton("-0.5s")
         btn_m.clicked.connect(lambda: self._shift_offset(-500))
-        offset_row.addWidget(btn_m)
+        bar_layout.addWidget(btn_m)
 
         self.btn_offset_reset = QPushButton("0.0s")
+        self.btn_offset_reset.setToolTip("点击重置时间偏移")
         self.btn_offset_reset.clicked.connect(self._reset_offset)
-        offset_row.addWidget(self.btn_offset_reset)
+        bar_layout.addWidget(self.btn_offset_reset)
 
         btn_p = QPushButton("+0.5s")
         btn_p.clicked.connect(lambda: self._shift_offset(500))
-        offset_row.addWidget(btn_p)
+        bar_layout.addWidget(btn_p)
 
-        offset_row.addStretch()
+        btn_link = QPushButton("手动链接")
+        btn_link.clicked.connect(self._prompt_manual_url)
+        bar_layout.addWidget(btn_link)
 
-        self.chk_bilingual = QCheckBox("双语字幕")
-        self.chk_bilingual.toggled.connect(self.bilingual_toggled.emit)
-        offset_row.addWidget(self.chk_bilingual)
-        layout.addLayout(offset_row)
-        return card
+        layout.addWidget(bar)
+        return page
 
-    def _build_settings_card(self) -> QFrame:
-        card = QFrame()
-        card.setObjectName("card")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(15, 13, 15, 13)
-        layout.setSpacing(10)
-
-        t = QLabel("悬浮字幕外观与设置")
-        t.setObjectName("cardTitle")
-        layout.addWidget(t)
-
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(9)
-
-        # Font size
-        grid.addWidget(QLabel("文字大小"), 0, 0)
-        self.font_slider = QSlider(Qt.Orientation.Horizontal)
-        self.font_slider.setRange(14, 56)
-        self.font_slider.valueChanged.connect(self._on_font_slider)
-        grid.addWidget(self.font_slider, 0, 1)
-        self.font_val_lbl = QLabel("24px")
-        self.font_val_lbl.setMinimumWidth(40)
-        self.font_val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        grid.addWidget(self.font_val_lbl, 0, 2)
-
-        # Text opacity
-        grid.addWidget(QLabel("文字透明度"), 1, 0)
-        self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self.opacity_slider.setRange(20, 100)
-        self.opacity_slider.valueChanged.connect(self._on_opacity_slider)
-        grid.addWidget(self.opacity_slider, 1, 1)
-        self.opacity_val_lbl = QLabel("95%")
-        self.opacity_val_lbl.setMinimumWidth(40)
-        self.opacity_val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        grid.addWidget(self.opacity_val_lbl, 1, 2)
-
-        # Languages
-        grid.addWidget(QLabel("主字幕语言"), 2, 0)
-        self.primary_lang_combo = QComboBox()
-        for label, code in PRIMARY_LANG_OPTIONS:
-            self.primary_lang_combo.addItem(label, code)
-        grid.addWidget(self.primary_lang_combo, 2, 1, 1, 2)
-
-        grid.addWidget(QLabel("副字幕语言"), 3, 0)
-        self.secondary_lang_combo = QComboBox()
-        for label, code in SECONDARY_LANG_OPTIONS:
-            self.secondary_lang_combo.addItem(label, code)
-        grid.addWidget(self.secondary_lang_combo, 3, 1, 1, 2)
-
-        # Proxy
-        grid.addWidget(QLabel("HTTP 代理"), 4, 0)
-        self.proxy_input = QLineEdit()
-        self.proxy_input.setPlaceholderText("留空直连，或填 http://127.0.0.1:7890")
-        grid.addWidget(self.proxy_input, 4, 1, 1, 2)
-
-        # ADB Path
-        grid.addWidget(QLabel("ADB 路径"), 5, 0)
-        adb_row = QHBoxLayout()
-        adb_row.setSpacing(6)
-        self.adb_input = QLineEdit()
-        adb_row.addWidget(self.adb_input, stretch=1)
-        btn_browse = QPushButton("浏览...")
-        btn_browse.clicked.connect(self._browse_adb)
-        adb_row.addWidget(btn_browse)
-        grid.addLayout(adb_row, 5, 1, 1, 2)
-
-        layout.addLayout(grid)
-
-        toggles = QHBoxLayout()
-        self.chk_top = QCheckBox("悬浮窗置顶")
-        self.chk_top.toggled.connect(self.always_on_top_toggled.emit)
-        toggles.addWidget(self.chk_top)
-
-        self.chk_lock = QCheckBox("锁定位置")
-        self.chk_lock.toggled.connect(self.lock_toggled.emit)
-        toggles.addWidget(self.chk_lock)
-        toggles.addStretch()
-        layout.addLayout(toggles)
-
-        bottom = QHBoxLayout()
-        btn_reset = QPushButton("重置悬浮窗位置")
-        btn_reset.clicked.connect(self.reset_overlay_position_requested.emit)
-        bottom.addWidget(btn_reset)
-        bottom.addStretch()
-
-        btn_apply = QPushButton("保存并应用")
-        btn_apply.setObjectName("primaryBtn")
-        btn_apply.clicked.connect(self._apply_settings)
-        bottom.addWidget(btn_apply)
-        layout.addLayout(bottom)
-        return card
-
-    def _build_transcript_card(self) -> QFrame:
-        card = QFrame()
-        card.setObjectName("card")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(10)
-
-        head = QHBoxLayout()
-        head.setSpacing(8)
-        t = QLabel("全文字幕（中英对照）")
-        t.setObjectName("cardTitle")
-        head.addWidget(t)
-
-        self.transcript_stats_lbl = QLabel("等待加载字幕...")
-        self.transcript_stats_lbl.setObjectName("muted")
-        head.addWidget(self.transcript_stats_lbl)
-        head.addStretch()
-
-        self.chk_auto_scroll = QCheckBox("自动跟随")
-        self.chk_auto_scroll.setChecked(True)
-        head.addWidget(self.chk_auto_scroll)
-
-        self.btn_translate_full = QPushButton("加载全文翻译")
-        self.btn_translate_full.setObjectName("primaryBtn")
-        self.btn_translate_full.clicked.connect(self.translate_full_requested.emit)
-        head.addWidget(self.btn_translate_full)
-
-        btn_copy_all = QPushButton("复制全文")
-        btn_copy_all.clicked.connect(self._copy_full_transcript)
-        head.addWidget(btn_copy_all)
-        layout.addLayout(head)
-
-        self.transcript_hint_lbl = QLabel("提示：点击任意一行即可一键复制该段中英字幕")
-        self.transcript_hint_lbl.setObjectName("muted")
-        layout.addWidget(self.transcript_hint_lbl)
-
-        self.transcript_view = QListView()
-        self.transcript_view.setObjectName("transcriptView")
-        self.transcript_view.setModel(self.transcript_model)
-        self.transcript_view.setItemDelegate(TranscriptItemDelegate(self.transcript_view))
-        self.transcript_view.setResizeMode(QListView.ResizeMode.Adjust)
-        self.transcript_view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.transcript_view.setSpacing(2)
-        self.transcript_view.clicked.connect(self._on_transcript_item_clicked)
-        layout.addWidget(self.transcript_view, stretch=1)
-        return card
-
-    # --- Public update methods ---
+    # --- Public updates ---
 
     def sync_from_config(self, config: AppConfig) -> None:
         self.config = config
-
-        self.font_slider.blockSignals(True)
-        self.font_slider.setValue(config.primary_font_size)
-        self.font_val_lbl.setText(f"{config.primary_font_size}px")
-        self.font_slider.blockSignals(False)
-
-        self.opacity_slider.blockSignals(True)
-        pct = int(round(config.text_opacity * 100))
-        self.opacity_slider.setValue(pct)
-        self.opacity_val_lbl.setText(f"{pct}%")
-        self.opacity_slider.blockSignals(False)
-
-        self.chk_bilingual.blockSignals(True)
-        self.chk_bilingual.setChecked(config.show_bilingual)
-        self.chk_bilingual.blockSignals(False)
-
-        self.chk_top.blockSignals(True)
-        self.chk_top.setChecked(config.always_on_top)
-        self.chk_top.blockSignals(False)
-
-        self.chk_lock.blockSignals(True)
-        self.chk_lock.setChecked(config.locked)
-        self.chk_lock.blockSignals(False)
-
-        self._select_combo_data(self.primary_lang_combo, config.primary_lang)
-        self._select_combo_data(self.secondary_lang_combo, config.secondary_lang)
-        self.proxy_input.setText(config.proxy)
-        self.adb_input.setText(config.adb_path)
+        self.settings_view.sync_from_config(config)
         self.update_offset_display(config.offset_ms)
+        self.apply_focus_styles()
 
-    @staticmethod
-    def _select_combo_data(combo: QComboBox, value: str) -> None:
-        for idx in range(combo.count()):
-            if str(combo.itemData(idx)).lower() == value.lower():
-                combo.setCurrentIndex(idx)
-                return
+    def apply_focus_styles(self) -> None:
+        fam = self.config.font_family or "Microsoft YaHei UI"
+        p_size = max(20, min(36, self.config.primary_font_size + 2))
+        s_size = max(16, min(28, self.config.secondary_font_size + 1))
+
+        p_font = QFont(fam, p_size)
+        p_font.setBold(True)
+        self.cur_primary_lbl.setFont(p_font)
+        self.cur_primary_lbl.setStyleSheet(
+            f"color: {self.config.primary_color or '#FFFFFF'};"
+        )
+
+        s_font = QFont(fam, s_size)
+        self.cur_secondary_lbl.setFont(s_font)
+        self.cur_secondary_lbl.setStyleSheet(
+            f"color: {self.config.secondary_color or '#FFE082'}; "
+            f"margin-top: {max(0, self.config.bilingual_gap)}px;"
+        )
+        self.cur_secondary_lbl.setVisible(self.config.show_bilingual)
 
     def _apply_badge_style(self, level: str, text: str) -> None:
         palette = {
@@ -837,7 +508,6 @@ class ControlPanelWindow(QMainWindow):
             f"color: {fg}; background-color: {bg}; border: 1px solid {border}; "
             f"border-radius: 13px; padding: 5px 12px; font-weight: 700; font-size: 12px;"
         )
-        self.status_dot.setStyleSheet(f"font-size: 18px; color: {fg};")
 
     def update_device_status(
         self, status: DeviceStatus, snapshot: Optional[PlaybackSnapshot]
@@ -846,27 +516,54 @@ class ControlPanelWindow(QMainWindow):
             f"已连接 · {status.model}" if status.connected and status.model else status.summary
         )
         self._apply_badge_style(status.level, short_badge)
-        self.conn_summary_lbl.setText(status.summary)
-        self.conn_detail_lbl.setText(status.detail)
+        self.conn_detail_lbl.setText(status.detail or status.summary)
 
         if not status.connected:
+            self._is_phone_playing = False
             self.yt_app_badge.setText("YouTube 未连接")
             self.yt_app_badge.setStyleSheet("color: #8B98B0; font-size: 12px;")
             return
 
         if snapshot is None:
+            self._is_phone_playing = False
             self.yt_app_badge.setText("等待手机打开 YouTube")
             self.yt_app_badge.setStyleSheet("color: #F59E0B; font-size: 12px; font-weight: 600;")
         elif snapshot.is_playing:
+            self._is_phone_playing = True
             self.yt_app_badge.setText(f"YouTube 播放中 ({snapshot.speed:.2g}x)")
             self.yt_app_badge.setStyleSheet("color: #22C55E; font-size: 12px; font-weight: 600;")
+            self.btn_phone_play_pause.setText("暂停手机")
         else:
+            self._is_phone_playing = False
             self.yt_app_badge.setText("YouTube 已暂停")
             self.yt_app_badge.setStyleSheet("color: #93C5FD; font-size: 12px; font-weight: 600;")
+            self.btn_phone_play_pause.setText("继续播放")
 
         if snapshot and snapshot.title:
             artist_suffix = f"  ·  {snapshot.artist}" if snapshot.artist else ""
             self.video_title_lbl.setText(f"{snapshot.title}{artist_suffix}")
+
+    def update_focus_subtitles(
+        self,
+        prev_text: str,
+        cur_primary: str,
+        cur_secondary: str,
+        next_text: str,
+    ) -> None:
+        self._current_en = cur_primary
+        self._current_zh = cur_secondary
+        if prev_text != self.prev_lbl.text():
+            self.prev_lbl.setText(prev_text)
+        if cur_primary != self.cur_primary_lbl.text():
+            self.cur_primary_lbl.setText(cur_primary or "...")
+        if self.config.show_bilingual:
+            if cur_secondary != self.cur_secondary_lbl.text():
+                self.cur_secondary_lbl.setText(cur_secondary)
+            self.cur_secondary_lbl.setVisible(bool(cur_secondary))
+        else:
+            self.cur_secondary_lbl.setVisible(False)
+        if next_text != self.next_lbl.text():
+            self.next_lbl.setText(next_text)
 
     def update_playback_time(self, position_ms: int, is_playing: bool) -> None:
         icon = "▶" if is_playing else "⏸"
@@ -880,34 +577,16 @@ class ControlPanelWindow(QMainWindow):
     def load_transcript_cues(
         self, cues: List[SubtitleCue], initial_translations: Optional[Dict[int, str]] = None
     ) -> None:
-        self.transcript_model.set_cues(cues, initial_translations)
-        self._refresh_transcript_stats()
+        self.transcript_view.load_cues(cues, initial_translations)
 
     def update_transcript_translations(self, updates: Dict[int, str]) -> None:
-        self.transcript_model.update_translations(updates)
-        self._refresh_transcript_stats()
-
-    def set_full_translate_running(self, running: bool, progress_text: str = "") -> None:
-        if running:
-            self.btn_translate_full.setText(progress_text or "停止翻译")
-        else:
-            self.btn_translate_full.setText("加载全文翻译")
+        self.transcript_view.update_translations(updates)
 
     def highlight_transcript_index(self, idx: int) -> None:
-        changed = self.transcript_model.set_active_index(idx)
-        if changed and idx >= 0 and self.chk_auto_scroll.isChecked():
-            model_idx = self.transcript_model.index(idx)
-            self.transcript_view.scrollTo(
-                model_idx, QAbstractItemView.ScrollHint.PositionAtCenter
-            )
+        self.transcript_view.highlight_cue_index(idx)
 
-    def _refresh_transcript_stats(self) -> None:
-        total = self.transcript_model.rowCount()
-        done = self.transcript_model.translated_count()
-        if total == 0:
-            self.transcript_stats_lbl.setText("暂无字幕")
-        else:
-            self.transcript_stats_lbl.setText(f"共 {total} 句 · 已译 {done} 句")
+    def set_full_translate_running(self, running: bool, progress_text: str = "") -> None:
+        self.transcript_view.set_full_translate_running(running, progress_text)
 
     def update_overlay_visible(self, visible: bool) -> None:
         self._overlay_visible = visible
@@ -925,41 +604,23 @@ class ControlPanelWindow(QMainWindow):
 
     # --- Internal handlers ---
 
-    def _on_transcript_item_clicked(self, index: QModelIndex) -> None:
-        en = index.data(ROLE_PRIMARY) or ""
-        zh = index.data(ROLE_SECONDARY) or ""
-        text = f"{en}\n{zh}" if zh else en
-        if text.strip():
-            QApplication.clipboard().setText(text)
-            ts = index.data(ROLE_TIME) or ""
-            self.transcript_hint_lbl.setText(f"已复制 [{ts}] 字幕到剪贴板")
-
-    def _copy_full_transcript(self) -> None:
-        full = self.transcript_model.export_full_text()
-        if not full:
+    def _copy_current_focus(self) -> None:
+        parts = [p for p in (self._current_en.strip(), self._current_zh.strip()) if p]
+        if not parts:
             return
-        QApplication.clipboard().setText(full)
-        self.transcript_hint_lbl.setText(
-            f"已复制全部 {self.transcript_model.rowCount()} 句字幕到剪贴板"
-        )
+        if not self.config.show_bilingual:
+            parts = [self._current_en.strip()]
+        QApplication.clipboard().setText("\n".join(parts))
+        self.sub_status_lbl.setText("已复制当前句字幕到剪贴板")
 
-    def _prompt_wireless_connect(self) -> None:
-        address, ok = QInputDialog.getText(
+    def _prompt_manual_url(self) -> None:
+        text, ok = QInputDialog.getText(
             self,
-            "无线 ADB 连接",
-            "输入手机局域网 IP（例如 192.168.1.100 或 192.168.1.100:5555）：",
+            "手动指定 YouTube 视频",
+            "粘贴 YouTube 链接或 11 位 Video ID（留空恢复自动匹配）：",
         )
-        if ok and address.strip():
-            self.wireless_connect_requested.emit(address.strip())
-
-    def _submit_manual_url(self) -> None:
-        text = self.url_input.text().strip()
-        if text:
-            self.manual_url_submitted.emit(text)
-
-    def _clear_manual_url(self) -> None:
-        self.url_input.clear()
-        self.manual_url_submitted.emit("")
+        if ok:
+            self.manual_url_submitted.emit(text.strip())
 
     def _shift_offset(self, delta_ms: int) -> None:
         new_offset = self.config.offset_ms + delta_ms
@@ -971,31 +632,6 @@ class ControlPanelWindow(QMainWindow):
         self.config.offset_ms = 0
         self.update_offset_display(0)
         self.offset_changed.emit(0)
-
-    def _on_font_slider(self, value: int) -> None:
-        self.font_val_lbl.setText(f"{value}px")
-        self.font_size_changed.emit(value)
-
-    def _on_opacity_slider(self, value: int) -> None:
-        self.opacity_val_lbl.setText(f"{value}%")
-        self.text_opacity_changed.emit(value / 100.0)
-
-    def _browse_adb(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "选择 adb 可执行文件",
-            "",
-            "ADB 可执行文件 (adb.exe adb);;所有文件 (*)",
-        )
-        if path:
-            self.adb_input.setText(path)
-
-    def _apply_settings(self) -> None:
-        p_lang = str(self.primary_lang_combo.currentData())
-        s_lang = str(self.secondary_lang_combo.currentData())
-        proxy = self.proxy_input.text().strip()
-        adb_path = self.adb_input.text().strip() or "adb"
-        self.settings_applied.emit(p_lang, s_lang, proxy, adb_path)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._minimize_to_tray:

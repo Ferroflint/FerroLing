@@ -1,4 +1,4 @@
-"""Pure-text floating subtitle overlay with drag, wheel-resize, click-word copy, and right-click hide."""
+"""Pure-text floating subtitle overlay with drag, wheel-resize, word-copy, custom colors/spacing, and right-click hide+pause."""
 
 from __future__ import annotations
 
@@ -47,22 +47,21 @@ class SubtitleOverlayWindow(QWidget):
     """Minimal pure-text floating subtitle window.
 
     Interactions:
-    - Left-drag anywhere: move window (uses Qt native startSystemMove for WSLg/Wayland/Windows)
+    - Left-drag anywhere: move window (Qt native startSystemMove for WSLg/Wayland/Windows)
     - Mouse wheel: resize subtitle font size directly
     - Left-click a word: copy that word to clipboard
     - Double-click or click '复制整句': copy full subtitle (primary + secondary)
-    - Right-click: hide subtitle overlay
+    - Right-click anywhere on overlay: hide overlay (and optionally pause phone YouTube)
     """
 
     font_size_changed = Signal(int)
-    text_opacity_changed = Signal(float)
-    hide_requested = Signal()
+    hide_and_pause_requested = Signal()
 
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
         self.config = config
 
-        self._primary_text = "左键按住拖动 · 滚轮调大小 · 点词复制 · 右键隐藏"
+        self._primary_text = "左键按住拖动 · 滚轮调大小 · 点词复制 · 右键隐藏并暂停"
         self._secondary_text = "等待手机播放 YouTube 视频..."
         self._word_boxes: List[_WordBox] = []
         self._hovered_word_idx: int = -1
@@ -73,6 +72,7 @@ class SubtitleOverlayWindow(QWidget):
         self._press_global: Optional[QPoint] = None
         self._drag_offset = QPoint()
         self._did_drag = False
+        self._right_click_guard = False
 
         # Toast feedback ("已复制: xxx")
         self._toast_text = ""
@@ -101,10 +101,10 @@ class SubtitleOverlayWindow(QWidget):
         self.btn_copy_all = QPushButton("复制整句", self)
         self.btn_copy_all.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_copy_all.setStyleSheet(
-            "QPushButton { background: rgba(15, 23, 42, 185); color: #E2E8F0; "
+            "QPushButton { background: rgba(15, 23, 42, 190); color: #E2E8F0; "
             "border: 1px solid rgba(148, 163, 184, 120); border-radius: 6px; "
             "padding: 3px 9px; font-size: 11px; font-weight: 600; }"
-            "QPushButton:hover { background: rgba(59, 130, 246, 220); color: white; border-color: #60A5FA; }"
+            "QPushButton:hover { background: rgba(59, 130, 246, 225); color: white; border-color: #60A5FA; }"
         )
         self.btn_copy_all.clicked.connect(self.copy_full_subtitle)
         self.btn_copy_all.adjustSize()
@@ -129,23 +129,28 @@ class SubtitleOverlayWindow(QWidget):
         self._auto_adjust_height()
         self.update()
 
+    def apply_appearance(self) -> None:
+        """Re-render overlay immediately after any style config change."""
+        self._auto_adjust_height()
+        self.update()
+        self._save_timer.start()
+
     def apply_font_size(self, size: int) -> None:
         self.config.primary_font_size = max(14, min(56, size))
         self.config.secondary_font_size = max(12, min(46, self.config.primary_font_size - 4))
-        self._auto_adjust_height()
-        self.update()
-        self._save_timer.start()
+        self.apply_appearance()
 
     def apply_text_opacity(self, opacity: float) -> None:
         self.config.text_opacity = max(0.2, min(1.0, opacity))
-        self.update()
-        self._save_timer.start()
+        self.apply_appearance()
+
+    def apply_bg_opacity(self, opacity: float) -> None:
+        self.config.bg_opacity = max(0.0, min(0.95, opacity))
+        self.apply_appearance()
 
     def apply_bilingual(self, enabled: bool) -> None:
         self.config.show_bilingual = enabled
-        self._auto_adjust_height()
-        self.update()
-        self._save_timer.start()
+        self.apply_appearance()
 
     def apply_locked(self, locked: bool) -> None:
         self.config.locked = locked
@@ -172,7 +177,7 @@ class SubtitleOverlayWindow(QWidget):
             y = avail.y() + avail.height() - h - 70
             self.setGeometry(x, y, w, h)
         else:
-            self.setGeometry(200, 720, 920, 140)
+            self.setGeometry(200, 720, 940, 150)
         self._persist_geometry()
 
     def copy_full_subtitle(self) -> None:
@@ -197,12 +202,12 @@ class SubtitleOverlayWindow(QWidget):
     # --- Layout & Painting ---
 
     def _primary_font(self) -> QFont:
-        f = QFont("Microsoft YaHei UI", self.config.primary_font_size)
+        f = QFont(self.config.font_family or "Microsoft YaHei UI", self.config.primary_font_size)
         f.setBold(True)
         return f
 
     def _secondary_font(self) -> QFont:
-        return QFont("Microsoft YaHei UI", self.config.secondary_font_size)
+        return QFont(self.config.font_family or "Microsoft YaHei UI", self.config.secondary_font_size)
 
     def _layout_primary_words(self, width: int, top_y: int) -> Tuple[List[_WordBox], int]:
         text = self._primary_text.strip()
@@ -211,7 +216,7 @@ class SubtitleOverlayWindow(QWidget):
 
         fm = QFontMetrics(self._primary_font())
         space_w = fm.horizontalAdvance(" ")
-        line_h = fm.height() + 6
+        line_h = fm.height() + max(0, self.config.line_spacing)
         max_line_w = max(200, width - 40)
 
         tokens = text.split()
@@ -272,9 +277,11 @@ class SubtitleOverlayWindow(QWidget):
         _, y_after_primary = self._layout_primary_words(self.width(), top_y=28)
         sec_lines = self._wrap_secondary_lines(self.width())
         sec_fm = QFontMetrics(self._secondary_font())
-        sec_h = len(sec_lines) * (sec_fm.height() + 5)
-        needed = y_after_primary + (8 if sec_lines else 0) + sec_h + 36
-        target_h = max(104, min(420, needed))
+        sec_line_h = sec_fm.height() + max(0, self.config.line_spacing)
+        sec_h = len(sec_lines) * sec_line_h
+        gap = max(0, self.config.bilingual_gap) if sec_lines else 0
+        needed = y_after_primary + gap + sec_h + 36
+        target_h = max(104, min(460, needed))
         if abs(target_h - self.height()) > 8:
             self.resize(self.width(), target_h)
 
@@ -295,10 +302,11 @@ class SubtitleOverlayWindow(QWidget):
         shadow_alpha: int,
         align: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignCenter,
     ) -> None:
-        shadow_color = QColor(0, 0, 0, shadow_alpha)
-        painter.setPen(shadow_color)
-        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (0, 2), (1, 2)):
-            painter.drawText(rect.translated(dx, dy), align, text)
+        if self.config.text_shadow_enabled:
+            shadow_color = QColor(0, 0, 0, shadow_alpha)
+            painter.setPen(shadow_color)
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (0, 2), (1, 2)):
+                painter.drawText(rect.translated(dx, dy), align, text)
         painter.setPen(text_color)
         painter.drawText(rect, align, text)
 
@@ -307,13 +315,18 @@ class SubtitleOverlayWindow(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        # Very faint hover frame so user can feel drag area; pure transparent when not hovered
+        bg_path = QPainterPath()
+        bg_path.addRoundedRect(self.rect().adjusted(2, 2, -2, -2), 12, 12)
+
+        # Keep at least alpha=1 hit-test layer so right-click & drag never pass through transparent gaps
+        configured_bg_alpha = int(max(0.0, min(0.95, self.config.bg_opacity)) * 255)
         if self._hovered:
-            bg_path = QPainterPath()
-            bg_path.addRoundedRect(self.rect().adjusted(2, 2, -2, -2), 12, 12)
-            painter.fillPath(bg_path, QColor(15, 19, 28, 55))
-            painter.setPen(QPen(QColor(148, 163, 184, 70), 1.0))
+            paint_bg_alpha = max(55, configured_bg_alpha)
+            painter.fillPath(bg_path, QColor(15, 19, 28, paint_bg_alpha))
+            painter.setPen(QPen(QColor(148, 163, 184, 75), 1.0))
             painter.drawPath(bg_path)
+        else:
+            painter.fillPath(bg_path, QColor(15, 19, 28, max(1, configured_bg_alpha)))
 
         alpha = int(max(0.2, min(1.0, self.config.text_opacity)) * 255)
         shadow_alpha = int(alpha * 0.85)
@@ -323,7 +336,8 @@ class SubtitleOverlayWindow(QWidget):
         painter.setFont(p_font)
         self._word_boxes, y = self._layout_primary_words(self.width(), top_y=28)
 
-        normal_color = QColor(255, 255, 255, alpha)
+        normal_color = QColor(self.config.primary_color or "#FFFFFF")
+        normal_color.setAlpha(alpha)
         hover_color = QColor(125, 211, 252, alpha)
 
         for idx, box in enumerate(self._word_boxes):
@@ -342,15 +356,16 @@ class SubtitleOverlayWindow(QWidget):
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             )
 
-        # 2. Draw secondary (Chinese) subtitle
+        # 2. Draw secondary (translated) subtitle
         sec_lines = self._wrap_secondary_lines(self.width())
         if sec_lines:
             s_font = self._secondary_font()
             painter.setFont(s_font)
             sec_fm = QFontMetrics(s_font)
-            sec_h = sec_fm.height() + 5
-            sec_color = QColor(255, 224, 130, alpha)
-            y += 6
+            sec_h = sec_fm.height() + max(0, self.config.line_spacing)
+            sec_color = QColor(self.config.secondary_color or "#FFE082")
+            sec_color.setAlpha(alpha)
+            y += max(0, self.config.bilingual_gap)
             for line in sec_lines:
                 line_rect = QRect(16, y, self.width() - 32, sec_fm.height())
                 self._draw_outlined_text(
@@ -360,7 +375,7 @@ class SubtitleOverlayWindow(QWidget):
 
         # 3. Draw copy feedback toast
         if self._toast_text:
-            t_font = QFont("Microsoft YaHei UI", 11)
+            t_font = QFont(self.config.font_family or "Microsoft YaHei UI", 11)
             t_font.setBold(True)
             painter.setFont(t_font)
             tfm = QFontMetrics(t_font)
@@ -383,6 +398,16 @@ class SubtitleOverlayWindow(QWidget):
                 return idx
         return -1
 
+    def _trigger_hide_and_pause(self) -> None:
+        if self._right_click_guard:
+            return
+        self._right_click_guard = True
+        QTimer.singleShot(250, self._reset_right_click_guard)
+        self.hide_and_pause_requested.emit()
+
+    def _reset_right_click_guard(self) -> None:
+        self._right_click_guard = False
+
     def enterEvent(self, event) -> None:  # noqa: N802
         self._hovered = True
         self._position_copy_button()
@@ -398,9 +423,12 @@ class SubtitleOverlayWindow(QWidget):
         self.update()
         super().leaveEvent(event)
 
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+        self._trigger_hide_and_pause()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.RightButton:
-            self.hide_requested.emit()
             event.accept()
             return
 
@@ -424,14 +452,12 @@ class SubtitleOverlayWindow(QWidget):
             dist = (pos - self._press_pos).manhattanLength()
             if dist >= 5:
                 self._did_drag = True
-                # Use native system move first (works reliably on WSLg/Wayland/X11/Windows)
                 win_handle = self.windowHandle()
                 if win_handle is not None and win_handle.startSystemMove():
                     self._press_pos = None
                     self._save_timer.start()
                     event.accept()
                     return
-                # Fallback to manual move
                 self.move(event.globalPosition().toPoint() - self._drag_offset)
                 self._save_timer.start()
                 event.accept()
@@ -452,6 +478,11 @@ class SubtitleOverlayWindow(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.RightButton:
+            event.accept()
+            self._trigger_hide_and_pause()
+            return
+
         if event.button() == Qt.MouseButton.LeftButton:
             if not self._did_drag and self._press_pos is not None:
                 hit = self._hit_test_word(event.position().toPoint())

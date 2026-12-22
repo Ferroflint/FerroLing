@@ -400,6 +400,34 @@ class AdbMonitor:
         except Exception as exc:
             return False, f"无线连接失败: {exc}"
 
+    def _send_media_keyevent(self, keycode: int, serial_override: str = "") -> Tuple[bool, str]:
+        """Send Android media keyevent (126=PLAY, 127=PAUSE, 85=PLAY_PAUSE)."""
+        target_serial = serial_override or self.serial
+        if not target_serial:
+            status = self.check_connection()
+            if not status.connected:
+                return False, status.summary
+            target_serial = status.serial
+        try:
+            proc = subprocess.run(
+                [*self._base_cmd(serial_override=target_serial), "shell", "input", "keyevent", str(keycode)],
+                timeout=self.timeout_sec,
+                **_subprocess_kwargs(),
+            )
+            if proc.returncode == 0:
+                return True, "OK"
+            return False, (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        except Exception as exc:
+            return False, str(exc)
+
+    def send_media_pause(self, serial_override: str = "") -> Tuple[bool, str]:
+        """Send KEYCODE_MEDIA_PAUSE (127) to pause Android playback."""
+        return self._send_media_keyevent(127, serial_override=serial_override)
+
+    def send_media_play(self, serial_override: str = "") -> Tuple[bool, str]:
+        """Send KEYCODE_MEDIA_PLAY (126) to resume Android playback."""
+        return self._send_media_keyevent(126, serial_override=serial_override)
+
     def poll_youtube(self) -> Tuple[Optional[PlaybackSnapshot], DeviceStatus]:
         """Poll current YouTube playback snapshot via `dumpsys media_session`."""
         status = self.check_connection()

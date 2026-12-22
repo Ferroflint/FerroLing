@@ -1,6 +1,8 @@
-"""Unit tests for ADB MediaSession parsing, video ID extraction, and subtitle sync."""
+"""Unit tests for ADB MediaSession parsing, video ID extraction, config, and subtitle sync."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 from yt_float_sub.adb_monitor import (
     STATE_PAUSED,
@@ -8,6 +10,7 @@ from yt_float_sub.adb_monitor import (
     parse_adb_devices_output,
     parse_media_session_dump,
 )
+from yt_float_sub.config import AppConfig
 from yt_float_sub.sync_engine import SubtitleCue, SubtitleTrack, SyncEngine
 from yt_float_sub.youtube_subs import extract_video_id
 
@@ -160,6 +163,28 @@ class TestSyncEngine(unittest.TestCase):
         # Apply +500ms offset: 3200 + 500 = 3700 => Second line
         engine.offset_ms = 500
         self.assertEqual(engine.get_subtitles_at(3200), ("Second line", "第二行"))
+
+
+class TestAppConfig(unittest.TestCase):
+    def test_save_and_load_appearance_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = AppConfig(
+                primary_color="#E2F8F5",
+                secondary_color="#6EE7B7",
+                line_spacing=12,
+                bilingual_gap=14,
+                text_opacity=0.8,
+                right_click_pauses_phone=True,
+            )
+            cfg.save(cfg_path)
+            loaded = AppConfig.load(cfg_path)
+            self.assertEqual(loaded.primary_color, "#E2F8F5")
+            self.assertEqual(loaded.secondary_color, "#6EE7B7")
+            self.assertEqual(loaded.line_spacing, 12)
+            self.assertEqual(loaded.bilingual_gap, 14)
+            self.assertAlmostEqual(loaded.text_opacity, 0.8)
+            self.assertTrue(loaded.right_click_pauses_phone)
 
 
 if __name__ == "__main__":

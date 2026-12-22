@@ -16,14 +16,21 @@ class AppConfig:
     # Window geometry & appearance
     window_x: int = 200
     window_y: int = 760
-    window_width: int = 920
-    window_height: int = 160
+    window_width: int = 940
+    window_height: int = 150
     primary_font_size: int = 24
-    secondary_font_size: int = 19
+    secondary_font_size: int = 20
+    font_family: str = "Microsoft YaHei UI"
+    primary_color: str = "#FFFFFF"
+    secondary_color: str = "#FFE082"
+    line_spacing: int = 6
+    bilingual_gap: int = 8
+    text_shadow_enabled: bool = True
     text_opacity: float = 0.95  # 0.2 ~ 1.0
     bg_opacity: float = 0.0  # 0.0 = pure text overlay
     always_on_top: bool = True
     locked: bool = False
+    right_click_pauses_phone: bool = True
     show_bilingual: bool = True
 
     # Subtitle & sync settings
