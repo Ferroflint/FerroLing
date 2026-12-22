@@ -1,38 +1,31 @@
-# yt-float-sub
+# YT Float Sub & 飞灵小灵 (FerroLing)
 
-在 **安卓手机使用 YouTube 官方 App** 播放视频时，通过 ADB 实时读取播放进度，在 **Windows 电脑** 上显示**可自由拖动位置、调整大小的双语悬浮字幕**。
+在 **安卓手机** 上使用 **YouTube 官方 App / 网易云音乐 / Spotify** 播放视频或音乐时，将播放状态与时间轴实时同步到 **Windows 电脑**，呈现极简纯文字双语悬浮字幕、沉浸式专注字幕流与播客文章双语阅读视图。
 
 ## 核心特性
 
-- **精美暗色系主控面板 + 系统托盘**：
-  - 顶部与设备卡片实时展示 **连接状态胶囊徽章**（绿点：已连接并显示手机型号与 USB/无线模式；黄点：等待手机授权；红点：未检测到设备）。
-  - 一键 **刷新检测**、**无线 ADB 连接**、**显示/隐藏悬浮字幕**、**重置悬浮窗位置**。
-  - 可视化滑块实时调节字号与背景透明度，内置主/副字幕语言选择、HTTP 代理配置与 `adb.exe` 文件浏览选择。
-  - 关闭主控面板自动最小化到系统托盘，不打断悬浮字幕显示。
-- **支持 YouTube 官方 App**：通过 `adb shell dumpsys media_session` 读取手机端播放状态、倍速与毫秒级进度，手机端无需安装任何额外软件。
-- **可自由调整大小和位置的悬浮窗**：
-  - 鼠标左键按住窗口任意处即可**拖动位置**，拖拽四条边或四个角即可 **8 方向自由调整大小**。
-  - 顶部工具栏带有实时连接状态圆点，鼠标移开自动隐藏，仅保留半透明圆角字幕区域。
-  - 支持 `Ctrl + 滚轮` 实时调字号、`Alt + 滚轮` 实时调背景透明度，并自动保存配置到 `config.json`。
-- **原版精准字幕 + 双语显示**：自动匹配当前视频并拉取 YouTube 原生字幕（默认原语种 + 简体中文双语），支持粘贴 YouTube 链接覆盖与 ±0.5s 时间轴微调。
+- **双连接模式（免 USB 调试优先 + ADB 备用）**：
+  - **飞灵小灵 (FerroLing) Wi-Fi 直连**：安装极简安卓伴侣端（`com.zhangzy.ferro_ling`，仅 ~850 KB），开启「通知使用权」即可脱离数据线与开发者选项，支持局域网 UDP 广播 + 并发 TCP 端口自动发现。
+  - **ADB 模式（免装手机端）**：支持 USB / 无线 ADB 读取 `dumpsys media_session`。
+- **多播放源自动识别与标签栏切换**：
+  - 支持 **YouTube**、**网易云音乐**、**Spotify**，顶栏横向胶囊标签一键切换后台播放源并精准控制播放/暂停。
+  - 在飞灵小灵模式下，支持 **全平台点击字幕/歌词原生 `seekTo` 无感跳转播放**。
+- **三视图现代桌面端**：
+  - **专注字幕**：居中沉浸式字幕流，滚轮自由浏览，点击任意一句跳转播放。
+  - **全文字幕**：支持 **时间轴模式** 与 **文章模式（去时间轴、自动合并自然段落，专为 Podcast 优化）**，支持关键词搜索、一键批量全文翻译、复制全文与 Windows 原生弹窗导出 TXT。
+  - **偏好设置**：主/副字幕取色器与配色预设、字体/字号、行间距、中英间距、文字/背景透明度、文字描边、单实例保护与固定用户目录持久化（`%APPDATA%\YTFloatSub\config.json`）。
+- **纯文字悬浮字幕交互**：
+  - 左键拖动位置 · 左键长按复制整句 · 左键单击单词复制 · 滚轮调字号 · 鼠标中键开关翻译 · 右键切换手机播放/暂停。
 
 ---
 
-## Windows 快速开始
+## 快速开始（Windows 桌面端）
 
-### 1. 准备环境
-
-1. 安装 **Python 3.10+**（安装时勾选 `Add Python to PATH`）。
-2. 安装 **ADB (Android Platform-Tools)**：
-   - 下载 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools) 并解压，将 `adb.exe` 所在目录加入系统 `PATH`（或在程序右键菜单里直接指定 `adb.exe` 的完整路径）。
-3. 安卓手机开启 **开发者选项 → USB 调试**，用数据线连接电脑并在手机上点击「允许 USB 调试」。
-   - **想无线使用？** 先插线运行 `adb tcpip 5555`，再运行 `adb connect <手机局域网IP>:5555`，即可拔掉数据线。
-
-### 2. 启动程序
-
-双击项目根目录的 **`run.bat`**（首次运行会自动创建 `.venv` 并安装依赖），或者在终端手动运行：
+### 方式一：直接运行源码
 
 ```powershell
+git clone <你的仓库地址>
+cd yt-float-sub
 python -m venv .venv
 .\.venv\Scripts\activate
 pip install -r requirements.txt
@@ -40,18 +33,28 @@ set PYTHONPATH=src
 python -m yt_float_sub.main
 ```
 
-### 3. 常用操作
+或直接双击根目录的 **`run.bat`**。
 
-| 操作 | 说明 |
-| --- | --- |
-| 左键拖动悬浮窗 | 调整字幕位置 |
-| 拖拽四边 / 四角 | 调整悬浮窗大小 |
-| `Ctrl + 鼠标滚轮` | 实时放大 / 缩小字号 |
-| `Alt + 鼠标滚轮` | 实时调整背景透明度 |
-| 悬停顶部 `-0.5s` / `+0.5s` | 微调字幕提前或延后 |
-| 悬停顶部 `链接` 或右键菜单 | 当自动匹配有偏差时，手动粘贴 YouTube 链接/ID |
-| 悬停顶部 `锁定` | 锁定窗口位置与大小，防止误拖 |
-| 右键菜单 → 设置代理 | 配置代理（例如 `http://127.0.0.1:7890`） |
+### 方式二：打包为 Windows 单文件 EXE
+
+双击根目录的 **`build_exe.bat`**，将在 `dist\YTFloatSub.exe` 生成无需 Python 环境的单文件可执行程序。
+
+---
+
+## 编译安卓伴侣端：飞灵小灵 (`com.zhangzy.ferro_ling`)
+
+1. 在 `ferroling-android/local.properties` 中配置本机 Android SDK 路径：
+   ```properties
+   sdk.dir=你的Android_SDK路径
+   ```
+2. 执行构建：
+   ```bash
+   cd ferroling-android
+   ./gradlew assembleDebug
+   ```
+   输出 APK：`ferroling-android/app/build/outputs/apk/debug/app-debug.apk`
+
+详细通信协议、模块解耦说明与后续英语词汇库规划见 [docs/FERROLING_BRIDGE_SPEC.md](docs/FERROLING_BRIDGE_SPEC.md)。
 
 ---
 
@@ -59,22 +62,35 @@ python -m yt_float_sub.main
 
 ```text
 yt-float-sub/
+├── launcher.py                   # PyInstaller 打包入口
 ├── run.bat                       # Windows 一键启动脚本
-├── requirements.txt              # Python 依赖
-├── pyproject.toml                # 项目配置
+├── build_exe.bat                 # Windows 单文件 EXE 打包脚本
+├── docs/
+│   └── FERROLING_BRIDGE_SPEC.md  # 飞灵小灵协议规范、模块融合指南与词汇库规划
+├── ferroling-android/            # 飞灵小灵安卓伴侣工程 (com.zhangzy.ferro_ling)
 ├── src/yt_float_sub/
-│   ├── main.py                   # 主程序入口与后台线程调度
-│   ├── adb_monitor.py            # ADB MediaSession 轮询与进度平滑插值
-│   ├── youtube_subs.py           # YouTube 视频自动匹配与双语字幕拉取
-│   ├── sync_engine.py            # 二分查找字幕时间轴同步引擎
-│   ├── overlay_ui.py             # PySide6 可拖拽缩放半透明悬浮字幕窗
-│   └── config.py                 # 本地 config.json 配置持久化
+│   ├── main.py                   # 主程序入口、单实例锁与多线程调度
+│   ├── control_panel.py          # 三视图主窗口（专注字幕主页 + 顶栏播放源标签）
+│   ├── transcript_view.py        # 全文字幕页（时间轴 / 播客文章模式 / 搜索 / 导出）
+│   ├── settings_view.py          # 独立偏好设置页（配色、间距、透明度、网络与设备）
+│   ├── overlay_ui.py             # 纯文字悬浮字幕窗
+│   ├── ferroling_client.py       # 飞灵小灵局域网发现 + TCP NDJSON 客户端
+│   ├── adb_monitor.py            # ADB MediaSession 采集与远程控制
+│   ├── youtube_subs.py           # YouTube 视频匹配、字幕拉取与批量翻译
+│   ├── music_lyrics.py           # 网易云音乐 & LRCLIB 双语歌词拉取与 LRC 解析
+│   ├── sync_engine.py            # 二分查找同步引擎与文章段落合并算法
+│   ├── file_dialog.py            # Windows 原生文件保存/打开对话框封装
+│   └── config.py                 # 跨版本用户目录配置持久化
 └── tests/
-    └── test_core.py              # 核心解析与同步单元测试
+    └── test_core.py              # 核心单元测试
 ```
 
 ## 运行测试
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+PYTHONPATH=src python -m unittest discover -s tests -v
 ```
+
+## 参与协作
+
+欢迎一起开发！协作流程、分支规范与环境搭建请查看 [CONTRIBUTING.md](CONTRIBUTING.md)。
