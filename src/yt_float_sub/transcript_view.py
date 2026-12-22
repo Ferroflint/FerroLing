@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .file_dialog import pick_save_file
 from .overlay_ui import format_ms
 from .sync_engine import SubtitleCue
 
@@ -391,9 +392,7 @@ class TranscriptView(QWidget):
         full = self.model.export_full_text()
         if not full:
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出双语字幕", "subtitles.txt", "文本文件 (*.txt);;所有文件 (*)"
-        )
+        path = pick_save_file(self, "导出双语字幕", "subtitles.txt")
         if path:
             Path(path).write_text(full, encoding="utf-8")
             self.hint_lbl.setText(f"已导出至 {Path(path).name}")

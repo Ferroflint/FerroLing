@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from .config import AppConfig
+from .file_dialog import pick_open_file
 
 
 PRIMARY_LANG_OPTIONS = [
@@ -456,9 +457,7 @@ class SettingsView(QWidget):
         self.config.save()
 
     def _browse_adb(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "选择 adb 可执行文件", "", "ADB 可执行文件 (adb.exe adb);;所有文件 (*)"
-        )
+        path = pick_open_file(self, "选择 adb 可执行文件")
         if path:
             self.adb_input.setText(path)
 

@@ -3,12 +3,40 @@
 from __future__ import annotations
 
 import json
+import shutil
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import List
 
 
+def _default_adb_path() -> str:
+    if shutil.which("adb"):
+        return "adb"
+    if sys.platform == "win32":
+        candidates = [
+            Path.home() / "platform-tools" / "adb.exe",
+            Path("C:/platform-tools/adb.exe"),
+            Path.home() / "AppData/Local/Android/Sdk/platform-tools/adb.exe",
+        ]
+        for c in candidates:
+            if c.exists():
+                return str(c)
+    return "adb"
+
+
 DEFAULT_CONFIG_PATH = Path.cwd() / "config.json"
+
+
+DEFAULT_MEDIA_PACKAGES = [
+    "com.google.android.youtube",
+    "app.revanced.android.youtube",
+    "app.rvx.android.youtube",
+    "com.netease.cloudmusic",
+    "com.netease.cloudmusic.lite",
+    "com.spotify.music",
+    "com.spotify.lite",
+]
 
 
 @dataclass
@@ -40,15 +68,11 @@ class AppConfig:
     poll_interval_sec: float = 1.2
 
     # ADB & network settings
-    adb_path: str = "adb"
+    adb_path: str = field(default_factory=_default_adb_path)
     adb_serial: str = ""  # Optional device serial if multiple devices attached
     proxy: str = ""  # e.g. "http://127.0.0.1:7890"
     youtube_packages: List[str] = field(
-        default_factory=lambda: [
-            "com.google.android.youtube",
-            "app.revanced.android.youtube",
-            "app.rvx.android.youtube",
-        ]
+        default_factory=lambda: list(DEFAULT_MEDIA_PACKAGES)
     )
 
     @classmethod
@@ -61,7 +85,12 @@ class AppConfig:
             return cls()
         valid_fields = {f for f in cls.__dataclass_fields__}
         filtered = {k: v for k, v in data.items() if k in valid_fields}
-        return cls(**filtered)
+        cfg = cls(**filtered)
+        # Ensure NetEase & Spotify packages are automatically included for upgraded configs
+        for pkg in DEFAULT_MEDIA_PACKAGES:
+            if pkg not in cfg.youtube_packages:
+                cfg.youtube_packages.append(pkg)
+        return cfg
 
     def save(self, path: Path = DEFAULT_CONFIG_PATH) -> None:
         path.write_text(

@@ -23,6 +23,10 @@ DEFAULT_YOUTUBE_PACKAGES = (
     "com.google.android.youtube",
     "app.revanced.android.youtube",
     "app.rvx.android.youtube",
+    "com.netease.cloudmusic",
+    "com.netease.cloudmusic.lite",
+    "com.spotify.music",
+    "com.spotify.lite",
 )
 
 
@@ -61,7 +65,24 @@ class PlaybackSnapshot:
 
     @property
     def media_key(self) -> str:
-        return f"{self.title.strip()}||{self.artist.strip()}"
+        return f"{self.package}||{self.title.strip()}||{self.artist.strip()}"
+
+    @property
+    def source_type(self) -> str:
+        pkg = self.package.lower()
+        if "netease" in pkg:
+            return "netease"
+        if "spotify" in pkg:
+            return "spotify"
+        return "youtube"
+
+    @property
+    def source_display_name(self) -> str:
+        return {
+            "youtube": "YouTube",
+            "netease": "网易云音乐",
+            "spotify": "Spotify",
+        }.get(self.source_type, "媒体")
 
 
 def _subprocess_kwargs() -> dict:
@@ -236,12 +257,12 @@ def parse_media_session_dump(
         )
 
         score = 0
+        if is_playing:
+            score += 10
+        elif state_code == STATE_PAUSED:
+            score += 3
         if active:
             score += 4
-        if is_playing:
-            score += 3
-        elif state_code == STATE_PAUSED:
-            score += 2
         if title:
             score += 2
         candidates.append((score, snapshot))

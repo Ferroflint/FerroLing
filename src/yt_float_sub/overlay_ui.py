@@ -18,7 +18,7 @@ from PySide6.QtGui import (
     QPen,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QApplication, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from .config import AppConfig
 
@@ -61,18 +61,25 @@ class SubtitleOverlayWindow(QWidget):
         super().__init__()
         self.config = config
 
-        self._primary_text = "左键按住拖动 · 滚轮调大小 · 点词复制 · 右键播放/暂停"
-        self._secondary_text = "等待手机播放 YouTube 视频..."
+        self._primary_text = "左键拖动 · 长按复制整句 · 单击词复制 · 滚轮缩放 · 右键播放/暂停"
+        self._secondary_text = "等待手机播放 YouTube / 网易云 / Spotify..."
         self._word_boxes: List[_WordBox] = []
         self._hovered_word_idx: int = -1
         self._hovered: bool = False
 
-        # Drag vs click state
+        # Drag vs click vs long-press state
         self._press_pos: Optional[QPoint] = None
         self._press_global: Optional[QPoint] = None
         self._drag_offset = QPoint()
         self._did_drag = False
+        self._did_long_press = False
         self._right_click_guard = False
+
+        # Long-press left button (450ms) => silently copy full subtitle
+        self._long_press_timer = QTimer(self)
+        self._long_press_timer.setSingleShot(True)
+        self._long_press_timer.setInterval(450)
+        self._long_press_timer.timeout.connect(self._on_long_press)
 
         # Debounce geometry/config save
         self._save_timer = QTimer(self)
@@ -89,19 +96,6 @@ class SubtitleOverlayWindow(QWidget):
         )
         self.setMinimumSize(420, 90)
         self.setMouseTracking(True)
-
-        # Subtle hover-only "复制整句" button at top-right
-        self.btn_copy_all = QPushButton("复制整句", self)
-        self.btn_copy_all.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_copy_all.setStyleSheet(
-            "QPushButton { background: rgba(15, 23, 42, 190); color: #E2E8F0; "
-            "border: 1px solid rgba(148, 163, 184, 120); border-radius: 6px; "
-            "padding: 3px 9px; font-size: 11px; font-weight: 600; }"
-            "QPushButton:hover { background: rgba(59, 130, 246, 225); color: white; border-color: #60A5FA; }"
-        )
-        self.btn_copy_all.clicked.connect(self.copy_full_subtitle)
-        self.btn_copy_all.adjustSize()
-        self.btn_copy_all.hide()
 
     def _init_window_flags(self) -> None:
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
@@ -268,14 +262,6 @@ class SubtitleOverlayWindow(QWidget):
         if abs(target_h - self.height()) > 8:
             self.resize(self.width(), target_h)
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        self._position_copy_button()
-        super().resizeEvent(event)
-
-    def _position_copy_button(self) -> None:
-        self.btn_copy_all.adjustSize()
-        self.btn_copy_all.move(self.width() - self.btn_copy_all.width() - 10, 4)
-
     def _draw_outlined_text(
         self,
         painter: QPainter,
@@ -368,17 +354,20 @@ class SubtitleOverlayWindow(QWidget):
     def _reset_right_click_guard(self) -> None:
         self._right_click_guard = False
 
+    def _on_long_press(self) -> None:
+        if self._press_pos is not None and not self._did_drag:
+            self._did_long_press = True
+            self.copy_full_subtitle()
+
     def enterEvent(self, event) -> None:  # noqa: N802
         self._hovered = True
-        self._position_copy_button()
-        self.btn_copy_all.show()
         self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         self._hovered = False
         self._hovered_word_idx = -1
-        self.btn_copy_all.hide()
+        self._long_press_timer.stop()
         self.unsetCursor()
         self.update()
         super().leaveEvent(event)
@@ -397,6 +386,8 @@ class SubtitleOverlayWindow(QWidget):
             self._press_global = event.globalPosition().toPoint()
             self._drag_offset = self._press_global - self.frameGeometry().topLeft()
             self._did_drag = False
+            self._did_long_press = False
+            self._long_press_timer.start()
             event.accept()
             return
 
@@ -408,9 +399,11 @@ class SubtitleOverlayWindow(QWidget):
             self._press_pos is not None
             and (event.buttons() & Qt.MouseButton.LeftButton)
             and not self.config.locked
+            and not self._did_long_press
         ):
             dist = (pos - self._press_pos).manhattanLength()
             if dist >= 5:
+                self._long_press_timer.stop()
                 self._did_drag = True
                 win_handle = self.windowHandle()
                 if win_handle is not None and win_handle.startSystemMove():
@@ -444,7 +437,8 @@ class SubtitleOverlayWindow(QWidget):
             return
 
         if event.button() == Qt.MouseButton.LeftButton:
-            if not self._did_drag and self._press_pos is not None:
+            self._long_press_timer.stop()
+            if not self._did_drag and not self._did_long_press and self._press_pos is not None:
                 hit = self._hit_test_word(event.position().toPoint())
                 if hit >= 0:
                     word = self._word_boxes[hit].copy_text
@@ -454,6 +448,7 @@ class SubtitleOverlayWindow(QWidget):
             self._press_pos = None
             self._press_global = None
             self._did_drag = False
+            self._did_long_press = False
             event.accept()
             return
         super().mouseReleaseEvent(event)

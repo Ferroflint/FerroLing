@@ -11,6 +11,7 @@ from yt_float_sub.adb_monitor import (
     parse_media_session_dump,
 )
 from yt_float_sub.config import AppConfig
+from yt_float_sub.music_lyrics import parse_lrc
 from yt_float_sub.sync_engine import SubtitleCue, SubtitleTrack, SyncEngine
 from yt_float_sub.youtube_subs import extract_video_id
 
@@ -185,6 +186,21 @@ class TestAppConfig(unittest.TestCase):
             self.assertEqual(loaded.bilingual_gap, 14)
             self.assertAlmostEqual(loaded.text_opacity, 0.8)
             self.assertTrue(loaded.right_click_pauses_phone)
+
+
+class TestMusicLyrics(unittest.TestCase):
+    def test_parse_lrc_multi_timestamps(self) -> None:
+        sample = """[ti:Demo]
+[00:10.50]First line
+[00:15.20][00:30.00]Chorus line
+"""
+        track = parse_lrc(sample)
+        self.assertIsNotNone(track)
+        assert track is not None
+        self.assertEqual(len(track), 3)
+        self.assertEqual(track.cue_at(11000).text, "First line")
+        self.assertEqual(track.cue_at(16000).text, "Chorus line")
+        self.assertEqual(track.cue_at(31000).text, "Chorus line")
 
 
 if __name__ == "__main__":

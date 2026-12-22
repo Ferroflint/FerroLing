@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from .adb_monitor import AdbMonitor, DeviceStatus, PlaybackSnapshot
 from .config import AppConfig
 from .control_panel import ControlPanelWindow, create_app_icon
+from .music_lyrics import fetch_music_lyrics
 from .overlay_ui import SubtitleOverlayWindow
 from .sync_engine import SubtitleCue, SyncEngine
 from .youtube_subs import (
@@ -100,7 +101,7 @@ class MediaKeyThread(QThread):
 
 
 class SubtitleLoadThread(QThread):
-    """Background worker that resolves video_id and downloads YouTube subtitles."""
+    """Background worker that resolves video/song and downloads synced subtitles or LRC lyrics."""
 
     finished_load = Signal(object)  # SubtitleFetchResult
 
@@ -109,15 +110,28 @@ class SubtitleLoadThread(QThread):
         config: AppConfig,
         title: str = "",
         artist: str = "",
+        source_type: str = "youtube",
         explicit_video_id: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.config = config
         self.title = title
         self.artist = artist
+        self.source_type = source_type
         self.explicit_video_id = explicit_video_id
 
     def run(self) -> None:
+        if not self.explicit_video_id and self.source_type in ("netease", "spotify"):
+            result = fetch_music_lyrics(
+                title=self.title,
+                artist=self.artist,
+                source_type=self.source_type,
+                show_bilingual=self.config.show_bilingual,
+                proxy=self.config.proxy,
+            )
+            self.finished_load.emit(result)
+            return
+
         video_id = self.explicit_video_id
         resolved_title = self.title
 
@@ -425,6 +439,7 @@ class Controller(QObject):
                 self._start_subtitle_load(
                     title=snapshot.title,
                     artist=snapshot.artist,
+                    source_type=snapshot.source_type,
                 )
 
     def _push_active_subtitles_to_views(self, idx: int) -> None:
@@ -474,6 +489,7 @@ class Controller(QObject):
         self,
         title: str = "",
         artist: str = "",
+        source_type: str = "youtube",
         explicit_video_id: Optional[str] = None,
     ) -> None:
         self._stop_full_translate()
@@ -482,16 +498,18 @@ class Controller(QObject):
         self._pending_indices.clear()
         self.panel.load_transcript_cues([])
 
-        label = explicit_video_id or title or "未知视频"
-        msg = f"正在匹配并加载字幕: {label[:40]}..."
-        self.overlay.set_subtitles("正在匹配并加载 YouTube 字幕...", "")
-        self.panel.update_focus_subtitles("", "正在匹配并加载 YouTube 字幕...", "", "")
+        label = explicit_video_id or title or "未知媒体"
+        kind = "歌词" if source_type in ("netease", "spotify") else "字幕"
+        msg = f"正在匹配并加载{kind}: {label[:40]}..."
+        self.overlay.set_subtitles(f"正在加载{kind}...", "")
+        self.panel.update_focus_subtitles("", f"正在加载{kind}...", "", "")
         self.panel.update_subtitle_status(msg)
 
         loader = SubtitleLoadThread(
             config=self.config,
             title=title,
             artist=artist,
+            source_type=source_type,
             explicit_video_id=explicit_video_id,
         )
         loader.finished_load.connect(self._on_subtitles_loaded)
@@ -711,6 +729,7 @@ class Controller(QObject):
             self._start_subtitle_load(
                 title=self._latest_snapshot.title,
                 artist=self._latest_snapshot.artist,
+                source_type=self._latest_snapshot.source_type,
             )
 
 

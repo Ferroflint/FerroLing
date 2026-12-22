@@ -310,8 +310,9 @@ class ControlPanelWindow(QMainWindow):
         guide = QLabel(
             "悬浮窗快捷键\n"
             "· 左键拖动位置\n"
+            "· 长按左键复制整句\n"
+            "· 单击词汇复制\n"
             "· 滚轮调节字号\n"
-            "· 点词一键复制\n"
             "· 右键暂停 / 播放"
         )
         guide.setObjectName("muted")
@@ -541,22 +542,24 @@ class ControlPanelWindow(QMainWindow):
 
         if not status.connected:
             self._is_phone_playing = False
-            self.yt_app_badge.setText("YouTube 未连接")
+            self.yt_app_badge.setText("未连接手机")
             self.yt_app_badge.setStyleSheet("color: #8B98B0; font-size: 12px;")
             return
 
         if snapshot is None:
             self._is_phone_playing = False
-            self.yt_app_badge.setText("等待手机打开 YouTube")
+            self.yt_app_badge.setText("等待播放 YouTube / 网易云 / Spotify")
             self.yt_app_badge.setStyleSheet("color: #F59E0B; font-size: 12px; font-weight: 600;")
         elif snapshot.is_playing:
             self._is_phone_playing = True
-            self.yt_app_badge.setText(f"YouTube 播放中 ({snapshot.speed:.2g}x)")
+            self.yt_app_badge.setText(
+                f"{snapshot.source_display_name} 播放中 ({snapshot.speed:.2g}x)"
+            )
             self.yt_app_badge.setStyleSheet("color: #22C55E; font-size: 12px; font-weight: 600;")
             self.btn_phone_play_pause.setText("暂停手机")
         else:
             self._is_phone_playing = False
-            self.yt_app_badge.setText("YouTube 已暂停")
+            self.yt_app_badge.setText(f"{snapshot.source_display_name} 已暂停")
             self.yt_app_badge.setStyleSheet("color: #93C5FD; font-size: 12px; font-weight: 600;")
             self.btn_phone_play_pause.setText("继续播放")
 
