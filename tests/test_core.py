@@ -5,6 +5,7 @@ import unittest
 from yt_float_sub.adb_monitor import (
     STATE_PAUSED,
     STATE_PLAYING,
+    parse_adb_devices_output,
     parse_media_session_dump,
 )
 from yt_float_sub.sync_engine import SubtitleCue, SubtitleTrack, SyncEngine
@@ -64,6 +65,16 @@ class TestAdbParser(unittest.TestCase):
         self.assertEqual(snap.title, "Python Asyncio Deep Dive")
         self.assertEqual(snap.artist, "Corey Schafer")
         self.assertEqual(snap.estimated_position_ms(now_monotonic=60.0), 12000)
+
+    def test_parse_adb_devices_l(self) -> None:
+        raw = """List of devices attached
+R3CT501ABCD            device usb:1-2 product:dm3q model:SM_S918B device:dm3q transport_id:1
+192.168.1.88:5555      unauthorized transport_id:2
+"""
+        devices = parse_adb_devices_output(raw)
+        self.assertEqual(len(devices), 2)
+        self.assertEqual(devices[0], ("R3CT501ABCD", "device", "SM S918B"))
+        self.assertEqual(devices[1], ("192.168.1.88:5555", "unauthorized", ""))
 
 
 class TestVideoIdExtraction(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""ADB MediaSession monitor for Android YouTube official app."""
+"""ADB MediaSession monitor and device connection manager for Android YouTube."""
 
 from __future__ import annotations
 
@@ -24,6 +24,19 @@ DEFAULT_YOUTUBE_PACKAGES = (
     "app.revanced.android.youtube",
     "app.rvx.android.youtube",
 )
+
+
+@dataclass
+class DeviceStatus:
+    """Structured ADB device connection state for friendly UI display."""
+
+    connected: bool
+    level: str  # "connected" | "warning" | "error"
+    summary: str
+    detail: str = ""
+    serial: str = ""
+    model: str = ""
+    is_wireless: bool = False
 
 
 @dataclass
@@ -85,6 +98,25 @@ def _parse_state_code(raw_state: str) -> int:
     return STATE_NONE
 
 
+def parse_adb_devices_output(output: str) -> List[Tuple[str, str, str]]:
+    """Parse `adb devices -l` into list of (serial, state, model)."""
+    result: List[Tuple[str, str, str]] = []
+    for line in output.splitlines()[1:]:
+        line = line.strip()
+        if not line or line.startswith("*"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        model = ""
+        m = re.search(r"\bmodel:([^\s]+)", line)
+        if m:
+            model = m.group(1).replace("_", " ")
+        result.append((serial, state, model))
+    return result
+
+
 def parse_media_session_dump(
     dump_text: str,
     packages: Iterable[str] = DEFAULT_YOUTUBE_PACKAGES,
@@ -97,8 +129,6 @@ def parse_media_session_dump(
 
     fetched_at = time.monotonic() if now_monotonic is None else now_monotonic
 
-    # Split into session blocks. Each session typically starts with:
-    # "    com.google.android.youtube/... (userId=0)" or "  MediaSessionRecord..."
     lines = dump_text.splitlines()
     blocks: List[Tuple[str, List[str]]] = []
     current_pkg: Optional[str] = None
@@ -117,7 +147,6 @@ def parse_media_session_dump(
             continue
 
         if current_pkg is not None:
-            # Stop block if a new top-level section begins (no indentation)
             if line and not line[0].isspace():
                 blocks.append((current_pkg, current_lines))
                 current_pkg = None
@@ -157,21 +186,15 @@ def parse_media_session_dump(
         position_ms = max(0, int(pos_m.group(1)))
         speed = float(speed_m.group(1)) if speed_m else 1.0
 
-        # Extract metadata title & artist
         title = ""
         artist = ""
 
-        # Common format: metadata: size=5, description=Video Title, Channel Name, null
         desc_m = re.search(r"metadata:[^\n]*description=([^\n]+)", block_text)
         if desc_m:
             raw_desc = desc_m.group(1).strip()
             parts = [p.strip() for p in raw_desc.rsplit(",", 2)]
             if len(parts) >= 2:
-                # Last field is usually album ("null" for YouTube)
-                if len(parts) == 3:
-                    title, artist = parts[0], parts[1]
-                else:
-                    title, artist = parts[0], parts[1]
+                title, artist = parts[0], parts[1]
             elif parts:
                 title = parts[0]
 
@@ -192,7 +215,6 @@ def parse_media_session_dump(
             fetched_monotonic=fetched_at,
         )
 
-        # Rank candidates: active + playing + has title wins
         score = 0
         if active:
             score += 4
@@ -226,87 +248,188 @@ class AdbMonitor:
         self.packages = tuple(packages)
         self.timeout_sec = timeout_sec
 
-    def _base_cmd(self) -> List[str]:
+    def _base_cmd(self, serial_override: str = "") -> List[str]:
         cmd = [self.adb_path]
-        if self.serial:
-            cmd.extend(["-s", self.serial])
+        target = serial_override or self.serial
+        if target:
+            cmd.extend(["-s", target])
         return cmd
 
-    def check_connection(self) -> Tuple[bool, str]:
-        """Return (is_ok, status_message)."""
+    def check_connection(self) -> DeviceStatus:
+        """Inspect connected Android devices and return structured status."""
         try:
             proc = subprocess.run(
-                [self.adb_path, "devices"],
+                [self.adb_path, "devices", "-l"],
                 timeout=self.timeout_sec,
                 **_subprocess_kwargs(),
             )
         except FileNotFoundError:
-            return False, f"找不到 ADB（{self.adb_path}），请先安装 platform-tools 并配置到 PATH"
+            return DeviceStatus(
+                connected=False,
+                level="error",
+                summary="未找到 ADB 程序",
+                detail=f"找不到 {self.adb_path}，请在设置中指定 adb.exe 路径或将 platform-tools 加入 PATH。",
+            )
         except subprocess.TimeoutExpired:
-            return False, "ADB 响应超时"
+            return DeviceStatus(
+                connected=False,
+                level="error",
+                summary="ADB 响应超时",
+                detail="请检查 ADB 服务是否卡死或数据线连接。",
+            )
         except Exception as exc:
-            return False, f"ADB 执行失败: {exc}"
+            return DeviceStatus(
+                connected=False,
+                level="error",
+                summary="ADB 执行失败",
+                detail=str(exc),
+            )
 
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip()
-            return False, f"ADB 错误: {err or proc.returncode}"
+            return DeviceStatus(
+                connected=False,
+                level="error",
+                summary="ADB 返回异常",
+                detail=err or f"退出码 {proc.returncode}",
+            )
 
-        devices: List[Tuple[str, str]] = []
-        for line in proc.stdout.splitlines()[1:]:
-            line = line.strip()
-            if not line:
-                continue
-            parts = line.split()
-            if len(parts) >= 2:
-                devices.append((parts[0], parts[1]))
-
+        devices = parse_adb_devices_output(proc.stdout)
         if not devices:
-            return False, "未检测到安卓设备（请连接 USB 或无线 ADB 并开启 USB 调试）"
+            return DeviceStatus(
+                connected=False,
+                level="error",
+                summary="未检测到安卓手机",
+                detail="请用 USB 连接手机并开启「USB 调试」，或点击「无线连接」输入手机 IP。",
+            )
 
+        target_devices = devices
         if self.serial:
-            matched = [d for d in devices if d[0] == self.serial]
-            if not matched:
-                return False, f"未找到指定设备 {self.serial}"
-            state = matched[0][1]
-            if state != "device":
-                return False, f"设备 {self.serial} 状态异常: {state}"
-            return True, f"已连接设备 {self.serial}"
+            target_devices = [d for d in devices if d[0] == self.serial]
+            if not target_devices:
+                return DeviceStatus(
+                    connected=False,
+                    level="error",
+                    summary=f"未找到设备 {self.serial}",
+                    detail="请检查设备连接或清空指定序列号。",
+                )
 
-        ready = [d for d in devices if d[1] == "device"]
+        ready = [d for d in target_devices if d[1] == "device"]
         if ready:
-            return True, f"已连接设备 {ready[0][0]}"
+            serial, _, model = ready[0]
+            is_wireless = ":" in serial
+            mode_label = "无线" if is_wireless else "USB"
+            display_name = model or serial
+            return DeviceStatus(
+                connected=True,
+                level="connected",
+                summary=f"已连接 · {display_name} ({mode_label})",
+                detail=f"设备序列号: {serial}",
+                serial=serial,
+                model=display_name,
+                is_wireless=is_wireless,
+            )
 
-        unauth = [d for d in devices if d[1] == "unauthorized"]
+        unauth = [d for d in target_devices if d[1] == "unauthorized"]
         if unauth:
-            return False, "请在手机弹窗上点击「允许 USB 调试」"
+            return DeviceStatus(
+                connected=False,
+                level="warning",
+                summary="等待手机授权",
+                detail="请在手机弹窗上勾选「始终允许」并点击「允许 USB 调试」。",
+                serial=unauth[0][0],
+            )
 
-        return False, f"设备状态异常: {devices[0][1]}"
+        offline = [d for d in target_devices if d[1] == "offline"]
+        if offline:
+            return DeviceStatus(
+                connected=False,
+                level="warning",
+                summary="设备离线",
+                detail="请重新插拔数据线或重新执行无线 ADB 连接。",
+                serial=offline[0][0],
+            )
 
-    def poll_youtube(self) -> Tuple[Optional[PlaybackSnapshot], str]:
+        return DeviceStatus(
+            connected=False,
+            level="warning",
+            summary=f"设备状态异常 ({target_devices[0][1]})",
+            detail=f"序列号: {target_devices[0][0]}",
+            serial=target_devices[0][0],
+        )
+
+    def connect_wireless(self, address: str) -> Tuple[bool, str]:
+        """Run `adb connect <ip:port>`."""
+        target = address.strip()
+        if not target:
+            return False, "请输入手机 IP 地址（例如 192.168.1.100 或 192.168.1.100:5555）"
+        if ":" not in target:
+            target = f"{target}:5555"
+        try:
+            proc = subprocess.run(
+                [self.adb_path, "connect", target],
+                timeout=6.0,
+                **_subprocess_kwargs(),
+            )
+            out = (proc.stdout or proc.stderr).strip()
+            ok = proc.returncode == 0 and (
+                "connected to" in out.lower() or "already connected" in out.lower()
+            )
+            return ok, out or ("连接成功" if ok else "连接失败")
+        except FileNotFoundError:
+            return False, f"找不到 ADB（{self.adb_path}）"
+        except Exception as exc:
+            return False, f"无线连接失败: {exc}"
+
+    def poll_youtube(self) -> Tuple[Optional[PlaybackSnapshot], DeviceStatus]:
         """Poll current YouTube playback snapshot via `dumpsys media_session`."""
-        ok, msg = self.check_connection()
-        if not ok:
-            return None, msg
+        status = self.check_connection()
+        if not status.connected:
+            return None, status
 
         try:
             proc = subprocess.run(
-                [*self._base_cmd(), "shell", "dumpsys", "media_session"],
+                [
+                    *self._base_cmd(serial_override=status.serial),
+                    "shell",
+                    "dumpsys",
+                    "media_session",
+                ],
                 timeout=self.timeout_sec,
                 **_subprocess_kwargs(),
             )
         except FileNotFoundError:
-            return None, f"找不到 ADB（{self.adb_path}）"
+            return None, DeviceStatus(
+                connected=False,
+                level="error",
+                summary="未找到 ADB 程序",
+                detail=f"找不到 {self.adb_path}",
+            )
         except subprocess.TimeoutExpired:
-            return None, "读取手机播放状态超时"
+            return None, DeviceStatus(
+                connected=False,
+                level="warning",
+                summary="读取播放状态超时",
+                detail="设备已连接但响应较慢，正在重试...",
+                serial=status.serial,
+                model=status.model,
+            )
         except Exception as exc:
-            return None, f"读取失败: {exc}"
+            return None, DeviceStatus(
+                connected=False,
+                level="error",
+                summary="读取失败",
+                detail=str(exc),
+            )
 
         if proc.returncode != 0:
             err = (proc.stderr or "").strip()
-            return None, f"ADB 命令失败: {err or proc.returncode}"
+            return None, DeviceStatus(
+                connected=False,
+                level="warning",
+                summary="ADB 读取失败",
+                detail=err or f"退出码 {proc.returncode}",
+            )
 
         snapshot = parse_media_session_dump(proc.stdout, packages=self.packages)
-        if snapshot is None:
-            return None, f"{msg} · 等待手机打开 YouTube 播放视频"
-
-        return snapshot, msg
+        return snapshot, status
