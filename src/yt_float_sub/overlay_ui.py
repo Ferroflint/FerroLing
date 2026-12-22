@@ -56,6 +56,7 @@ class SubtitleOverlayWindow(QWidget):
 
     font_size_changed = Signal(int)
     right_click_play_pause_requested = Signal()
+    middle_click_bilingual_toggled = Signal()
 
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
@@ -378,6 +379,11 @@ class SubtitleOverlayWindow(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.RightButton:
+            event.accept()
+            return
+
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self.middle_click_bilingual_toggled.emit()
             event.accept()
             return
 

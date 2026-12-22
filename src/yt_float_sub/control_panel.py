@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QButtonGroup,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -390,6 +391,7 @@ class ControlPanelWindow(QMainWindow):
     manual_url_submitted = Signal(str)
     offset_changed = Signal(int)
     seek_cue_requested = Signal(int)  # target start_ms
+    player_selected = Signal(str)  # "" = auto follow, or package name
 
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
@@ -399,6 +401,8 @@ class ControlPanelWindow(QMainWindow):
         self._is_phone_playing = False
         self._current_en = ""
         self._current_zh = ""
+        self._selected_package = ""  # "" means auto-follow active player
+        self._last_sessions_sig: tuple = ()
         self._focus_cues: List[SubtitleCue] = []
         self._focus_auto_follow_paused = False
         self._focus_resume_timer = QTimer(self)
@@ -464,6 +468,7 @@ class ControlPanelWindow(QMainWindow):
             "· 长按左键复制整句\n"
             "· 单击词汇复制\n"
             "· 滚轮调节字号\n"
+            "· 中键开关翻译\n"
             "· 右键暂停 / 播放"
         )
         guide.setObjectName("muted")
@@ -491,9 +496,13 @@ class ControlPanelWindow(QMainWindow):
         self.conn_badge = QLabel("● 正在检测设备...")
         top_layout.addWidget(self.conn_badge)
 
-        self.yt_app_badge = QLabel("YouTube 未检测")
-        self.yt_app_badge.setObjectName("muted")
-        top_layout.addWidget(self.yt_app_badge)
+        self.player_combo = QComboBox()
+        self.player_combo.setMinimumWidth(250)
+        self.player_combo.setMaximumWidth(380)
+        self.player_combo.setToolTip("检测手机后台全部播放器，可手动点击切换")
+        self.player_combo.addItem("自动跟随 · 等待播放", "")
+        self.player_combo.currentIndexChanged.connect(self._on_player_combo_changed)
+        top_layout.addWidget(self.player_combo)
 
         top_layout.addStretch()
 
@@ -640,8 +649,17 @@ class ControlPanelWindow(QMainWindow):
             f"border-radius: 13px; padding: 5px 12px; font-weight: 700; font-size: 12px;"
         )
 
+    def _on_player_combo_changed(self, index: int) -> None:
+        pkg = str(self.player_combo.itemData(index) or "")
+        if pkg != self._selected_package:
+            self._selected_package = pkg
+            self.player_selected.emit(pkg)
+
     def update_device_status(
-        self, status: DeviceStatus, snapshot: Optional[PlaybackSnapshot]
+        self,
+        status: DeviceStatus,
+        snapshot: Optional[PlaybackSnapshot],
+        all_sessions: Optional[List[PlaybackSnapshot]] = None,
     ) -> None:
         short_badge = (
             f"已连接 · {status.model}" if status.connected and status.model else status.summary
@@ -649,30 +667,61 @@ class ControlPanelWindow(QMainWindow):
         self._apply_badge_style(status.level, short_badge)
         self.conn_detail_lbl.setText(status.detail or status.summary)
 
-        if not status.connected:
+        sessions = list(all_sessions or ([] if snapshot is None else [snapshot]))
+
+        # Rebuild player selector dropdown only when session list or states change
+        sig = (
+            status.connected,
+            self._selected_package,
+            tuple(
+                (s.package, s.is_playing, s.title[:24])
+                for s in sessions
+            ),
+        )
+        if sig != self._last_sessions_sig:
+            self._last_sessions_sig = sig
+            self.player_combo.blockSignals(True)
+            self.player_combo.clear()
+            if not status.connected:
+                self.player_combo.addItem("未连接手机", "")
+            elif not sessions:
+                self.player_combo.addItem("自动跟随 · 等待打开播放器", "")
+            else:
+                top = sessions[0]
+                top_state = "播放中" if top.is_playing else "已暂停"
+                self.player_combo.addItem(
+                    f"自动跟随（{top.source_display_name} · {top_state}）", ""
+                )
+                for s in sessions:
+                    st = "▶" if s.is_playing else "⏸"
+                    short_t = (s.title[:22] + "…") if len(s.title) > 22 else s.title
+                    label = f"{st} {s.source_display_name}"
+                    if short_t:
+                        label += f" · {short_t}"
+                    self.player_combo.addItem(label, s.package)
+
+            # Restore selected package
+            target_idx = 0
+            if self._selected_package:
+                for i in range(self.player_combo.count()):
+                    if str(self.player_combo.itemData(i) or "") == self._selected_package:
+                        target_idx = i
+                        break
+            self.player_combo.setCurrentIndex(target_idx)
+            self.player_combo.blockSignals(False)
+
+        if not status.connected or snapshot is None:
             self._is_phone_playing = False
-            self.yt_app_badge.setText("未连接手机")
-            self.yt_app_badge.setStyleSheet("color: #8B98B0; font-size: 12px;")
             return
 
-        if snapshot is None:
-            self._is_phone_playing = False
-            self.yt_app_badge.setText("等待播放 YouTube / 网易云 / Spotify")
-            self.yt_app_badge.setStyleSheet("color: #F59E0B; font-size: 12px; font-weight: 600;")
-        elif snapshot.is_playing:
+        if snapshot.is_playing:
             self._is_phone_playing = True
-            self.yt_app_badge.setText(
-                f"{snapshot.source_display_name} 播放中 ({snapshot.speed:.2g}x)"
-            )
-            self.yt_app_badge.setStyleSheet("color: #22C55E; font-size: 12px; font-weight: 600;")
             self.btn_phone_play_pause.setText("暂停手机")
         else:
             self._is_phone_playing = False
-            self.yt_app_badge.setText(f"{snapshot.source_display_name} 已暂停")
-            self.yt_app_badge.setStyleSheet("color: #93C5FD; font-size: 12px; font-weight: 600;")
             self.btn_phone_play_pause.setText("继续播放")
 
-        if snapshot and snapshot.title:
+        if snapshot.title:
             artist_suffix = f"  ·  {snapshot.artist}" if snapshot.artist else ""
             self.video_title_lbl.setText(f"{snapshot.title}{artist_suffix}")
 

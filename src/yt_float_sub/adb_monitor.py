@@ -139,16 +139,16 @@ def parse_adb_devices_output(output: str) -> List[Tuple[str, str, str]]:
     return result
 
 
-def parse_media_session_dump(
+def parse_all_media_sessions(
     dump_text: str,
     packages: Iterable[str] = DEFAULT_YOUTUBE_PACKAGES,
     now_monotonic: Optional[float] = None,
     phone_uptime_ms: Optional[int] = None,
-) -> Optional[PlaybackSnapshot]:
-    """Parse `adb shell dumpsys media_session` output and extract YouTube playback state."""
+) -> List[PlaybackSnapshot]:
+    """Parse `adb shell dumpsys media_session` and return all matched sessions ranked by priority."""
     pkg_set = {p.strip() for p in packages if p.strip()}
     if not dump_text or not pkg_set:
-        return None
+        return []
 
     fetched_at = time.monotonic() if now_monotonic is None else now_monotonic
 
@@ -268,10 +268,33 @@ def parse_media_session_dump(
         candidates.append((score, snapshot))
 
     if not candidates:
-        return None
+        return []
 
     candidates.sort(key=lambda item: item[0], reverse=True)
-    return candidates[0][1]
+    # Deduplicate by package (keep highest-ranked session per app)
+    seen_pkgs: set[str] = set()
+    unique_sessions: List[PlaybackSnapshot] = []
+    for _, snap in candidates:
+        if snap.package not in seen_pkgs:
+            seen_pkgs.add(snap.package)
+            unique_sessions.append(snap)
+    return unique_sessions
+
+
+def parse_media_session_dump(
+    dump_text: str,
+    packages: Iterable[str] = DEFAULT_YOUTUBE_PACKAGES,
+    now_monotonic: Optional[float] = None,
+    phone_uptime_ms: Optional[int] = None,
+) -> Optional[PlaybackSnapshot]:
+    """Return the highest-priority matched playback session."""
+    sessions = parse_all_media_sessions(
+        dump_text,
+        packages=packages,
+        now_monotonic=now_monotonic,
+        phone_uptime_ms=phone_uptime_ms,
+    )
+    return sessions[0] if sessions else None
 
 
 class AdbMonitor:
@@ -494,11 +517,11 @@ class AdbMonitor:
         except Exception as exc:
             return False, str(exc)
 
-    def poll_youtube(self) -> Tuple[Optional[PlaybackSnapshot], DeviceStatus]:
-        """Poll current YouTube playback snapshot via `dumpsys media_session`."""
+    def poll_sessions(self) -> Tuple[List[PlaybackSnapshot], DeviceStatus]:
+        """Poll all supported media sessions via `dumpsys media_session`."""
         status = self.check_connection()
         if not status.connected:
-            return None, status
+            return [], status
 
         try:
             shell_cmd = (
@@ -515,14 +538,14 @@ class AdbMonitor:
                 **_subprocess_kwargs(),
             )
         except FileNotFoundError:
-            return None, DeviceStatus(
+            return [], DeviceStatus(
                 connected=False,
                 level="error",
                 summary="未找到 ADB 程序",
                 detail=f"找不到 {self.adb_path}",
             )
         except subprocess.TimeoutExpired:
-            return None, DeviceStatus(
+            return [], DeviceStatus(
                 connected=False,
                 level="warning",
                 summary="读取播放状态超时",
@@ -531,7 +554,7 @@ class AdbMonitor:
                 model=status.model,
             )
         except Exception as exc:
-            return None, DeviceStatus(
+            return [], DeviceStatus(
                 connected=False,
                 level="error",
                 summary="读取失败",
@@ -540,12 +563,17 @@ class AdbMonitor:
 
         if proc.returncode != 0:
             err = (proc.stderr or "").strip()
-            return None, DeviceStatus(
+            return [], DeviceStatus(
                 connected=False,
                 level="warning",
                 summary="ADB 读取失败",
                 detail=err or f"退出码 {proc.returncode}",
             )
 
-        snapshot = parse_media_session_dump(proc.stdout, packages=self.packages)
-        return snapshot, status
+        sessions = parse_all_media_sessions(proc.stdout, packages=self.packages)
+        return sessions, status
+
+    def poll_youtube(self) -> Tuple[Optional[PlaybackSnapshot], DeviceStatus]:
+        """Poll top-priority playback snapshot."""
+        sessions, status = self.poll_sessions()
+        return (sessions[0] if sessions else None), status

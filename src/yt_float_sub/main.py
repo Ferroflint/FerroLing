@@ -26,9 +26,9 @@ from .youtube_subs import (
 
 
 class AdbPollThread(QThread):
-    """Background worker that polls Android YouTube playback state via ADB."""
+    """Background worker that polls all Android media sessions via ADB."""
 
-    snapshot_ready = Signal(object, object)  # (Optional[PlaybackSnapshot], DeviceStatus)
+    sessions_ready = Signal(object, object)  # (List[PlaybackSnapshot], DeviceStatus)
 
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
@@ -54,10 +54,10 @@ class AdbPollThread(QThread):
     def run(self) -> None:
         while self._running:
             self._poll_now = False
-            snapshot, status = self.monitor.poll_youtube()
+            sessions, status = self.monitor.poll_sessions()
             if not self._running:
                 break
-            self.snapshot_ready.emit(snapshot, status)
+            self.sessions_ready.emit(sessions, status)
             sleep_total = max(0.4, float(self.config.poll_interval_sec))
             end_at = time.monotonic() + sleep_total
             while self._running and not self._poll_now and time.monotonic() < end_at:
@@ -272,6 +272,8 @@ class Controller(QObject):
         self.sync_engine.offset_ms = config.offset_ms
 
         self._latest_snapshot: Optional[PlaybackSnapshot] = None
+        self._latest_sessions: List[PlaybackSnapshot] = []
+        self._selected_package: str = ""  # "" = auto follow
         self._latest_status: Optional[DeviceStatus] = None
         self._active_media_key: str = ""
         self._manual_video_id: Optional[str] = None
@@ -287,7 +289,7 @@ class Controller(QObject):
         self._connect_signals()
 
         self.adb_thread = AdbPollThread(config)
-        self.adb_thread.snapshot_ready.connect(self._on_snapshot)
+        self.adb_thread.sessions_ready.connect(self._on_sessions)
         self.adb_thread.start()
 
         self.tick_timer = QTimer(self)
@@ -350,6 +352,7 @@ class Controller(QObject):
         self.panel.manual_url_submitted.connect(self._on_manual_url)
         self.panel.offset_changed.connect(self._on_offset_changed)
         self.panel.seek_cue_requested.connect(self._on_seek_cue)
+        self.panel.player_selected.connect(self._on_player_selected)
 
         # Transcript View -> Controller
         self.panel.transcript_view.translate_full_requested.connect(self._on_toggle_full_translate)
@@ -368,6 +371,9 @@ class Controller(QObject):
         self.overlay.font_size_changed.connect(self._on_font_size_changed_from_overlay)
         self.overlay.right_click_play_pause_requested.connect(
             self._on_overlay_right_click_play_pause
+        )
+        self.overlay.middle_click_bilingual_toggled.connect(
+            self._on_overlay_middle_click_bilingual
         )
 
     def show_panel(self) -> None:
@@ -478,12 +484,41 @@ class Controller(QObject):
         if ok:
             self.adb_thread.trigger_immediate_poll()
 
-    def _on_snapshot(
-        self, snapshot: Optional[PlaybackSnapshot], status: DeviceStatus
+    def _on_overlay_middle_click_bilingual(self) -> None:
+        new_val = not self.config.show_bilingual
+        self._on_bilingual_toggled(new_val)
+        self.panel.sync_from_config(self.config)
+
+    def _on_player_selected(self, package: str) -> None:
+        self._selected_package = package
+        self._manual_video_id = None
+        if self._latest_status is not None:
+            self._apply_sessions(self._latest_sessions, self._latest_status)
+
+    def _pick_active_session(
+        self, sessions: List[PlaybackSnapshot]
+    ) -> Optional[PlaybackSnapshot]:
+        if not sessions:
+            return None
+        if self._selected_package:
+            for s in sessions:
+                if s.package == self._selected_package:
+                    return s
+        return sessions[0]
+
+    def _on_sessions(
+        self, sessions: List[PlaybackSnapshot], status: DeviceStatus
     ) -> None:
-        self._latest_snapshot = snapshot
+        self._latest_sessions = list(sessions)
         self._latest_status = status
-        self.panel.update_device_status(status, snapshot)
+        self._apply_sessions(self._latest_sessions, status)
+
+    def _apply_sessions(
+        self, sessions: List[PlaybackSnapshot], status: DeviceStatus
+    ) -> None:
+        snapshot = self._pick_active_session(sessions)
+        self._latest_snapshot = snapshot
+        self.panel.update_device_status(status, snapshot, all_sessions=sessions)
 
         if not status.connected or snapshot is None:
             return
