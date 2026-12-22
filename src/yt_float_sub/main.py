@@ -185,13 +185,11 @@ class Controller(QObject):
         self._latest_snapshot: Optional[PlaybackSnapshot] = None
         self._active_media_key: str = ""
         self._manual_video_id: Optional[str] = None
-        self._loader: Optional[SubtitleLoadThread] = None
-        self._wireless_worker: Optional[WirelessConnectThread] = None
+        self._active_workers: set[QThread] = set()
         self._tray: Optional[QSystemTrayIcon] = None
         self._translation_cache: dict[str, str] = {}
         self._translating_text: str = ""
         self._last_primary_text: str = ""
-        self._translate_worker: Optional[LineTranslateThread] = None
 
         self._setup_tray()
         self._connect_signals()
@@ -291,10 +289,21 @@ class Controller(QObject):
         self.panel.close()
         self.app.quit()
 
+    def _track_worker(self, worker: QThread) -> None:
+        self._active_workers.add(worker)
+
+        def _cleanup() -> None:
+            self._active_workers.discard(worker)
+            worker.deleteLater()
+
+        worker.finished.connect(_cleanup)
+
     def shutdown(self) -> None:
         self.tick_timer.stop()
         self.adb_thread.stop()
         self.adb_thread.wait(2000)
+        for worker in list(self._active_workers):
+            worker.wait(1000)
         if self._tray is not None:
             self._tray.hide()
 
@@ -306,7 +315,7 @@ class Controller(QObject):
     def _on_wireless_connect(self, address: str) -> None:
         worker = WirelessConnectThread(self.config.adb_path, address)
         worker.finished_connect.connect(self._on_wireless_finished)
-        self._wireless_worker = worker
+        self._track_worker(worker)
         worker.start()
 
     def _on_wireless_finished(self, ok: bool, message: str) -> None:
@@ -366,7 +375,7 @@ class Controller(QObject):
                         proxy=self.config.proxy,
                     )
                     worker.translated_ready.connect(self._on_line_translated)
-                    self._translate_worker = worker
+                    self._track_worker(worker)
                     worker.start()
             self.overlay.set_subtitles(primary_text, secondary_text)
 
@@ -399,7 +408,7 @@ class Controller(QObject):
             explicit_video_id=explicit_video_id,
         )
         loader.finished_load.connect(self._on_subtitles_loaded)
-        self._loader = loader
+        self._track_worker(loader)
         loader.start()
 
     def _on_subtitles_loaded(self, result: SubtitleFetchResult) -> None:
