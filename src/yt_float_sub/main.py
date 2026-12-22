@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtGui import QAction
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .adb_monitor import AdbMonitor, DeviceStatus, PlaybackSnapshot
@@ -912,17 +913,50 @@ class Controller(QObject):
             )
 
 
+SINGLE_INSTANCE_KEY = "yt-float-sub-single-instance-v1"
+
+
+def _notify_existing_instance() -> bool:
+    """If another instance is already running, ask it to show its panel and return True."""
+    sock = QLocalSocket()
+    sock.connectToServer(SINGLE_INSTANCE_KEY)
+    if sock.waitForConnected(250):
+        sock.write(b"SHOW\n")
+        sock.flush()
+        sock.waitForBytesWritten(250)
+        sock.disconnectFromServer()
+        return True
+    return False
+
+
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("yt-float-sub")
     app.setWindowIcon(create_app_icon())
     app.setQuitOnLastWindowClosed(False)
 
+    # Enforce single instance: focus existing window instead of spawning duplicate overlays
+    if _notify_existing_instance():
+        return 0
+
+    QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+    instance_server = QLocalServer(app)
+    instance_server.listen(SINGLE_INSTANCE_KEY)
+
     config = AppConfig.load()
     panel = ControlPanelWindow(config)
     overlay = SubtitleOverlayWindow(config)
     controller = Controller(app, config, panel, overlay)
     app.aboutToQuit.connect(controller.shutdown)
+    app.aboutToQuit.connect(instance_server.close)
+
+    def _on_new_instance_connection() -> None:
+        conn = instance_server.nextPendingConnection()
+        if conn is not None:
+            conn.readyRead.connect(lambda: (conn.readAll(), conn.close()))
+            controller.show_panel()
+
+    instance_server.newConnection.connect(_on_new_instance_connection)
 
     panel.show()
     overlay.show()
