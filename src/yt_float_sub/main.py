@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from .adb_monitor import AdbMonitor, DeviceStatus, PlaybackSnapshot
 from .config import AppConfig
 from .control_panel import ControlPanelWindow, create_app_icon
+from .ferroling_client import FerroLingClient
 from .music_lyrics import fetch_music_lyrics
 from .overlay_ui import SubtitleOverlayWindow
 from .sync_engine import SubtitleCue, SyncEngine
@@ -254,7 +255,9 @@ class BatchTranslateThread(QThread):
 
 
 class Controller(QObject):
-    """Coordinates ADB state, subtitle loading, batch translation, 3-view panel, tray, and overlay."""
+    """Coordinates FerroLing Wi-Fi / ADB state, subtitle loading, batch translation, panel, tray, and overlay."""
+
+    ferroling_sessions_signal = Signal(object, object)
 
     def __init__(
         self,
@@ -288,8 +291,19 @@ class Controller(QObject):
         self._setup_tray()
         self._connect_signals()
 
+        self.ferroling_sessions_signal.connect(self._on_ferroling_sessions)
+        self.ferroling_client = FerroLingClient(
+            packages=config.youtube_packages,
+            manual_host=config.ferroling_host,
+            on_update=lambda sessions, status: self.ferroling_sessions_signal.emit(
+                sessions, status
+            ),
+        )
+        if config.connection_mode in ("auto", "ferroling"):
+            self.ferroling_client.start()
+
         self.adb_thread = AdbPollThread(config)
-        self.adb_thread.sessions_ready.connect(self._on_sessions)
+        self.adb_thread.sessions_ready.connect(self._on_adb_sessions)
         self.adb_thread.start()
 
         self.tick_timer = QTimer(self)
@@ -410,6 +424,7 @@ class Controller(QObject):
     def shutdown(self) -> None:
         self.tick_timer.stop()
         self._stop_full_translate()
+        self.ferroling_client.stop()
         self.adb_thread.stop()
         self.adb_thread.wait(2000)
         for worker in list(self._active_workers):
@@ -421,7 +436,17 @@ class Controller(QObject):
 
     # --- ADB & playback callbacks ---
 
+    def _using_ferroling(self) -> bool:
+        return (
+            self.config.connection_mode in ("auto", "ferroling")
+            and self.ferroling_client.is_connected
+        )
+
     def _send_phone_media_action(self, action: str) -> None:
+        if self._using_ferroling():
+            pkg = self._latest_snapshot.package if self._latest_snapshot else ""
+            self.ferroling_client.send_command(action, package=pkg)
+            return
         serial = self._latest_status.serial if self._latest_status else self.config.adb_serial
         worker = MediaKeyThread(self.config.adb_path, serial, action)
         worker.finished_key.connect(lambda _ok, _msg: self.adb_thread.trigger_immediate_poll())
@@ -443,9 +468,15 @@ class Controller(QObject):
             self._send_phone_media_action("play")
 
     def _on_seek_cue(self, start_ms: int) -> None:
+        # Native millisecond seekTo works for ALL players (YouTube / NetEase / Spotify) via FerroLing!
+        if self._using_ferroling():
+            pkg = self._latest_snapshot.package if self._latest_snapshot else ""
+            self.ferroling_client.send_command("seek", package=pkg, position_ms=start_ms)
+            return
+
         vid = self.sync_engine.video_id
         if not vid or vid.startswith("music:"):
-            self.panel.update_subtitle_status("当前音乐 App 暂不支持外部精确跳转，仅 YouTube 支持点击跳转")
+            self.panel.update_subtitle_status("ADB 模式下仅 YouTube 支持跳转；连接「飞灵小灵」后支持全平台点击跳转")
             return
         serial = self._latest_status.serial if self._latest_status else self.config.adb_serial
         pkg = (
@@ -506,9 +537,23 @@ class Controller(QObject):
                     return s
         return sessions[0]
 
-    def _on_sessions(
+    def _on_ferroling_sessions(
         self, sessions: List[PlaybackSnapshot], status: DeviceStatus
     ) -> None:
+        if self.config.connection_mode == "adb":
+            return
+        if status.connected or self.config.connection_mode == "ferroling":
+            self._latest_sessions = list(sessions)
+            self._latest_status = status
+            self._apply_sessions(self._latest_sessions, status)
+
+    def _on_adb_sessions(
+        self, sessions: List[PlaybackSnapshot], status: DeviceStatus
+    ) -> None:
+        if self.config.connection_mode == "ferroling":
+            return
+        if self._using_ferroling():
+            return
         self._latest_sessions = list(sessions)
         self._latest_status = status
         self._apply_sessions(self._latest_sessions, status)
@@ -791,7 +836,13 @@ class Controller(QObject):
             self.toggle_overlay()
 
     def _on_settings_applied(
-        self, primary_lang: str, secondary_lang: str, proxy: str, adb_path: str
+        self,
+        primary_lang: str,
+        secondary_lang: str,
+        proxy: str,
+        adb_path: str,
+        conn_mode: str,
+        ferroling_host: str,
     ) -> None:
         lang_or_proxy_changed = (
             primary_lang != self.config.primary_lang
@@ -804,13 +855,21 @@ class Controller(QObject):
         self.config.secondary_lang = secondary_lang
         self.config.proxy = proxy
         self.config.adb_path = adb_path
+        self.config.connection_mode = conn_mode
+        self.config.ferroling_host = ferroling_host
         self.config.save()
+
+        self.ferroling_client.set_manual_host(ferroling_host)
+        if conn_mode in ("auto", "ferroling"):
+            self.ferroling_client.start()
+        else:
+            self.ferroling_client.stop()
 
         if adb_changed:
             self.adb_thread.update_adb_path(adb_path)
         if lang_or_proxy_changed:
             self._reload_current_subtitles()
-        self.panel.update_subtitle_status("语言与网络设置已保存并生效")
+        self.panel.update_subtitle_status("连接、语言与网络设置已保存并生效")
 
     def _reload_current_subtitles(self) -> None:
         if self._manual_video_id:

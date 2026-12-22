@@ -67,7 +67,9 @@ class AppConfig:
     offset_ms: int = 0
     poll_interval_sec: float = 1.2
 
-    # ADB & network settings
+    # ADB, FerroLing Wi-Fi & network settings
+    connection_mode: str = "auto"  # "auto" | "ferroling" | "adb"
+    ferroling_host: str = ""  # Optional manual phone IP for FerroLing companion app
     adb_path: str = field(default_factory=_default_adb_path)
     adb_serial: str = ""  # Optional device serial if multiple devices attached
     proxy: str = ""  # e.g. "http://127.0.0.1:7890"

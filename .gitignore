@@ -18,3 +18,9 @@ config.json
 .idea/
 .DS_Store
 Thumbs.db
+
+# Android build artifacts
+ferroling-android/local.properties
+ferroling-android/.gradle/
+ferroling-android/build/
+ferroling-android/app/build/

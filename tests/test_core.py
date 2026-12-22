@@ -11,6 +11,7 @@ from yt_float_sub.adb_monitor import (
     parse_media_session_dump,
 )
 from yt_float_sub.config import AppConfig
+from yt_float_sub.ferroling_client import parse_ferroling_sessions_payload
 from yt_float_sub.music_lyrics import parse_lrc
 from yt_float_sub.sync_engine import (
     SubtitleCue,
@@ -221,6 +222,31 @@ class TestMusicLyrics(unittest.TestCase):
         self.assertIn("今天聊睡眠。", paras[0].secondary)
         self.assertEqual(paras[1].primary, "Let's dive in.")
         self.assertEqual(paras[1].secondary, "我们开始吧。")
+
+    def test_parse_ferroling_sessions_payload(self) -> None:
+        payload = {
+            "type": "sessions",
+            "device": "PLZ110",
+            "uptime_ms": 50000,
+            "sessions": [
+                {
+                    "package": "com.netease.cloudmusic",
+                    "title": "Yeh Yeh",
+                    "artist": "Diana Krall",
+                    "is_playing": True,
+                    "state_code": 3,
+                    "position_ms": 10000,
+                    "speed": 1.0,
+                    "updated_ms": 48000,
+                }
+            ],
+        }
+        dev, sessions = parse_ferroling_sessions_payload(payload, now_monotonic=1.0)
+        self.assertEqual(dev, "PLZ110")
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].source_type, "netease")
+        # 10000 + (50000 - 48000) = 12000
+        self.assertEqual(sessions[0].position_ms, 12000)
 
 
 if __name__ == "__main__":

@@ -53,6 +53,12 @@ FONT_FAMILY_OPTIONS = [
     "Arial",
 ]
 
+CONNECTION_MODE_OPTIONS = [
+    ("自动（优先飞灵小灵 Wi-Fi，备用 ADB）", "auto"),
+    ("仅飞灵小灵 Wi-Fi（免 USB 调试）", "ferroling"),
+    ("仅 ADB 模式（USB / 无线调试）", "adb"),
+]
+
 COLOR_PRESETS = [
     ("经典白黄", "#FFFFFF", "#FFE082"),
     ("极简纯白", "#FFFFFF", "#CBD5E1"),
@@ -70,7 +76,7 @@ class SettingsView(QWidget):
     bilingual_toggled = Signal(bool)
     reset_overlay_position_requested = Signal()
     wireless_connect_requested = Signal(str)
-    network_lang_applied = Signal(str, str, str, str)  # primary_lang, secondary_lang, proxy, adb_path
+    network_lang_applied = Signal(str, str, str, str, str, str)  # primary_lang, secondary_lang, proxy, adb_path, conn_mode, ferroling_host
 
     def __init__(self, config: AppConfig, parent=None) -> None:
         super().__init__(parent)
@@ -280,24 +286,35 @@ class SettingsView(QWidget):
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(10)
 
-        grid.addWidget(QLabel("主字幕语言"), 0, 0)
+        grid.addWidget(QLabel("连接方式"), 0, 0)
+        self.conn_mode_combo = QComboBox()
+        for label, code in CONNECTION_MODE_OPTIONS:
+            self.conn_mode_combo.addItem(label, code)
+        grid.addWidget(self.conn_mode_combo, 0, 1)
+
+        grid.addWidget(QLabel("飞灵小灵 IP"), 1, 0)
+        self.ferroling_host_input = QLineEdit()
+        self.ferroling_host_input.setPlaceholderText("留空自动发现，或手动填手机 IP（如 192.168.100.227）")
+        grid.addWidget(self.ferroling_host_input, 1, 1)
+
+        grid.addWidget(QLabel("主字幕语言"), 2, 0)
         self.primary_lang_combo = QComboBox()
         for label, code in PRIMARY_LANG_OPTIONS:
             self.primary_lang_combo.addItem(label, code)
-        grid.addWidget(self.primary_lang_combo, 0, 1)
+        grid.addWidget(self.primary_lang_combo, 2, 1)
 
-        grid.addWidget(QLabel("副字幕语言"), 1, 0)
+        grid.addWidget(QLabel("副字幕语言"), 3, 0)
         self.secondary_lang_combo = QComboBox()
         for label, code in SECONDARY_LANG_OPTIONS:
             self.secondary_lang_combo.addItem(label, code)
-        grid.addWidget(self.secondary_lang_combo, 1, 1)
+        grid.addWidget(self.secondary_lang_combo, 3, 1)
 
-        grid.addWidget(QLabel("HTTP 代理"), 2, 0)
+        grid.addWidget(QLabel("HTTP 代理"), 4, 0)
         self.proxy_input = QLineEdit()
         self.proxy_input.setPlaceholderText("留空直连，或填 http://127.0.0.1:7890")
-        grid.addWidget(self.proxy_input, 2, 1)
+        grid.addWidget(self.proxy_input, 4, 1)
 
-        grid.addWidget(QLabel("ADB 路径"), 3, 0)
+        grid.addWidget(QLabel("ADB 路径"), 5, 0)
         adb_row = QHBoxLayout()
         adb_row.setSpacing(6)
         self.adb_input = QLineEdit()
@@ -309,7 +326,7 @@ class SettingsView(QWidget):
         btn_wireless.setObjectName("accentBtn")
         btn_wireless.clicked.connect(self._prompt_wireless)
         adb_row.addWidget(btn_wireless)
-        grid.addLayout(adb_row, 3, 1)
+        grid.addLayout(adb_row, 5, 1)
 
         layout.addLayout(grid)
 
@@ -361,6 +378,8 @@ class SettingsView(QWidget):
             chk.setChecked(val)
             chk.blockSignals(False)
 
+        self._select_combo_data(self.conn_mode_combo, config.connection_mode)
+        self.ferroling_host_input.setText(config.ferroling_host)
         self._select_combo_data(self.primary_lang_combo, config.primary_lang)
         self._select_combo_data(self.secondary_lang_combo, config.secondary_lang)
         self.proxy_input.setText(config.proxy)
@@ -475,4 +494,8 @@ class SettingsView(QWidget):
         s_lang = str(self.secondary_lang_combo.currentData())
         proxy = self.proxy_input.text().strip()
         adb_path = self.adb_input.text().strip() or "adb"
-        self.network_lang_applied.emit(p_lang, s_lang, proxy, adb_path)
+        conn_mode = str(self.conn_mode_combo.currentData())
+        ferroling_host = self.ferroling_host_input.text().strip()
+        self.network_lang_applied.emit(
+            p_lang, s_lang, proxy, adb_path, conn_mode, ferroling_host
+        )
