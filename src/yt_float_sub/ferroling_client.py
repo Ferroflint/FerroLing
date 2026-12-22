@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import socket
 import threading
@@ -64,6 +65,74 @@ def parse_ferroling_sessions_payload(
             )
         )
     return device, result
+
+
+def _local_lan_prefixes() -> List[str]:
+    """Return local private IPv4 /24 prefixes (e.g. ['192.168.100.']) for fast TCP fallback discovery."""
+    prefixes: List[str] = []
+    seen: set[str] = set()
+    ips: List[str] = []
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ips.append(info[4][0])
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ips.append(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+
+    for ip in ips:
+        if ip.startswith(("192.168.", "10.")) or (
+            ip.startswith("172.") and 16 <= int(ip.split(".")[1]) <= 31
+        ):
+            parts = ip.split(".")
+            if len(parts) == 4:
+                prefix = ".".join(parts[:3]) + "."
+                if prefix not in seen:
+                    seen.add(prefix)
+                    prefixes.append(prefix)
+    return prefixes
+
+
+def scan_lan_for_ferroling(port: int = FERROLING_TCP_PORT, timeout: float = 0.35) -> Optional[str]:
+    """Fast concurrent /24 TCP port probe when UDP broadcast is blocked by router/firewall."""
+    prefixes = _local_lan_prefixes()
+    if not prefixes:
+        return None
+
+    # Prioritize 192.168.x.x first (most common Wi-Fi LAN)
+    prefixes.sort(key=lambda p: (0 if p.startswith("192.168.") else 1, p))
+
+    found_ip: List[str] = []
+    stop_event = threading.Event()
+
+    def _probe(ip: str) -> None:
+        if stop_event.is_set():
+            return
+        try:
+            sock = socket.create_connection((ip, port), timeout=timeout)
+            sock.close()
+            if not stop_event.is_set():
+                found_ip.append(ip)
+                stop_event.set()
+        except Exception:
+            pass
+
+    for prefix in prefixes:
+        candidates = [f"{prefix}{i}" for i in range(1, 255)]
+        with ThreadPoolExecutor(max_workers=64) as pool:
+            for ip in candidates:
+                if stop_event.is_set():
+                    break
+                pool.submit(_probe, ip)
+        if found_ip:
+            return found_ip[0]
+    return None
 
 
 class FerroLingClient:
@@ -190,11 +259,21 @@ class FerroLingClient:
         return self._discovered_host, self._discovered_port
 
     def _tcp_client_loop(self) -> None:
+        last_scan_ts = 0.0
         while self._running:
             host, port = self._target_endpoint()
             if not host:
-                time.sleep(0.6)
-                continue
+                now = time.monotonic()
+                if now - last_scan_ts >= 5.0:
+                    last_scan_ts = now
+                    scanned = scan_lan_for_ferroling(port=self.port)
+                    if scanned:
+                        self._discovered_host = scanned
+                        self._discovered_port = self.port
+                        host, port = scanned, self.port
+                if not host:
+                    time.sleep(0.6)
+                    continue
 
             sock: Optional[socket.socket] = None
             try:
