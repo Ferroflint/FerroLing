@@ -94,3 +94,7 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 ## 参与协作
 
 欢迎一起开发！协作流程、分支规范与环境搭建请查看 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## License
+
+本项目采用 [Apache License 2.0](LICENSE) 开源协议。
