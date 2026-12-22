@@ -1,10 +1,10 @@
-"""Main application entry point tying ADB polling, control panel, tray, and overlay together."""
+"""Main application entry point tying ADB polling, control panel, tray, translation, and overlay together."""
 
 from __future__ import annotations
 
 import sys
 import time
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtGui import QAction
@@ -14,13 +14,13 @@ from .adb_monitor import AdbMonitor, DeviceStatus, PlaybackSnapshot
 from .config import AppConfig
 from .control_panel import ControlPanelWindow, create_app_icon
 from .overlay_ui import SubtitleOverlayWindow
-from .sync_engine import SyncEngine
+from .sync_engine import SubtitleCue, SyncEngine
 from .youtube_subs import (
     SubtitleFetchResult,
     extract_video_id,
     fetch_subtitles,
     search_youtube_video,
-    translate_line_fallback,
+    translate_batch,
 )
 
 
@@ -145,27 +145,56 @@ class SubtitleLoadThread(QThread):
         self.finished_load.emit(result)
 
 
-class LineTranslateThread(QThread):
-    """Lightweight async translator for single subtitle lines when YouTube translation is unavailable."""
+class BatchTranslateThread(QThread):
+    """Translates a list of (cue_index, text) items in chunks and emits progressive updates."""
 
-    translated_ready = Signal(str, str)  # (original_text, translated_text)
+    chunk_translated = Signal(str, object)  # (video_id, Dict[int, str])
+    progress_updated = Signal(int, int)  # (done_count, total_count)
 
-    def __init__(self, text: str, target_lang: str, proxy: str = "") -> None:
+    def __init__(
+        self,
+        video_id: str,
+        items: List[Tuple[int, str]],
+        target_lang: str,
+        proxy: str = "",
+        batch_size: int = 20,
+    ) -> None:
         super().__init__()
-        self.text = text
+        self.video_id = video_id
+        self.items = items
         self.target_lang = target_lang
         self.proxy = proxy
+        self.batch_size = max(1, batch_size)
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
 
     def run(self) -> None:
-        translated = translate_line_fallback(
-            self.text, target_lang=self.target_lang, proxy=self.proxy
-        )
-        if translated:
-            self.translated_ready.emit(self.text, translated)
+        total = len(self.items)
+        done = 0
+        for start in range(0, total, self.batch_size):
+            if self._cancelled:
+                break
+            chunk = self.items[start : start + self.batch_size]
+            texts = [t for _, t in chunk]
+            translated = translate_batch(
+                texts, target_lang=self.target_lang, proxy=self.proxy
+            )
+            updates: Dict[int, str] = {}
+            for (idx, _), tr in zip(chunk, translated):
+                if tr:
+                    updates[idx] = tr
+            done += len(chunk)
+            if updates and not self._cancelled:
+                self.chunk_translated.emit(self.video_id, updates)
+            self.progress_updated.emit(done, total)
+            if start + self.batch_size < total and not self._cancelled:
+                time.sleep(0.15)
 
 
 class Controller(QObject):
-    """Coordinates ADB state, subtitle loading, control panel, tray, and overlay."""
+    """Coordinates ADB state, subtitle loading, batch translation, panel, tray, and overlay."""
 
     def __init__(
         self,
@@ -186,10 +215,13 @@ class Controller(QObject):
         self._active_media_key: str = ""
         self._manual_video_id: Optional[str] = None
         self._active_workers: set[QThread] = set()
+        self._full_translate_worker: Optional[BatchTranslateThread] = None
         self._tray: Optional[QSystemTrayIcon] = None
-        self._translation_cache: dict[str, str] = {}
-        self._translating_text: str = ""
-        self._last_primary_text: str = ""
+
+        # Per-video cue translations indexed by primary cue index
+        self._index_translations: Dict[int, str] = {}
+        self._pending_indices: set[int] = set()
+        self._last_active_idx: int = -1
 
         self._setup_tray()
         self._connect_signals()
@@ -202,6 +234,15 @@ class Controller(QObject):
         self.tick_timer.setInterval(100)
         self.tick_timer.timeout.connect(self._on_tick)
         self.tick_timer.start()
+
+    def _track_worker(self, worker: QThread) -> None:
+        self._active_workers.add(worker)
+
+        def _cleanup() -> None:
+            self._active_workers.discard(worker)
+            worker.deleteLater()
+
+        worker.finished.connect(_cleanup)
 
     def _setup_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -246,24 +287,16 @@ class Controller(QObject):
         self.panel.manual_url_submitted.connect(self._on_manual_url)
         self.panel.offset_changed.connect(self._on_offset_changed)
         self.panel.font_size_changed.connect(self._on_font_size_changed_from_panel)
-        self.panel.opacity_changed.connect(self._on_opacity_changed_from_panel)
+        self.panel.text_opacity_changed.connect(self._on_text_opacity_changed)
         self.panel.bilingual_toggled.connect(self._on_bilingual_toggled)
         self.panel.always_on_top_toggled.connect(self._on_always_on_top_toggled)
         self.panel.lock_toggled.connect(self._on_lock_toggled)
         self.panel.settings_applied.connect(self._on_settings_applied)
+        self.panel.translate_full_requested.connect(self._on_toggle_full_translate)
 
         # Overlay -> Controller
-        self.overlay.manual_url_submitted.connect(self._on_manual_url)
-        self.overlay.offset_changed.connect(self._on_offset_changed)
-        self.overlay.bilingual_toggled.connect(self._on_bilingual_toggled)
         self.overlay.font_size_changed.connect(self._on_font_size_changed_from_overlay)
-        self.overlay.opacity_changed.connect(self._on_opacity_changed_from_overlay)
-        self.overlay.lock_toggled.connect(self._on_lock_toggled)
-        self.overlay.always_on_top_toggled.connect(self._on_always_on_top_toggled)
-        self.overlay.open_panel_requested.connect(self.show_panel)
         self.overlay.hide_requested.connect(self.hide_overlay)
-        self.overlay.quit_requested.connect(self.quit_app)
-        self.overlay.refresh_requested.connect(self._reload_current_subtitles)
 
     def show_panel(self) -> None:
         self.panel.show()
@@ -289,20 +322,14 @@ class Controller(QObject):
         self.panel.close()
         self.app.quit()
 
-    def _track_worker(self, worker: QThread) -> None:
-        self._active_workers.add(worker)
-
-        def _cleanup() -> None:
-            self._active_workers.discard(worker)
-            worker.deleteLater()
-
-        worker.finished.connect(_cleanup)
-
     def shutdown(self) -> None:
         self.tick_timer.stop()
+        self._stop_full_translate()
         self.adb_thread.stop()
         self.adb_thread.wait(2000)
         for worker in list(self._active_workers):
+            if isinstance(worker, BatchTranslateThread):
+                worker.cancel()
             worker.wait(1000)
         if self._tray is not None:
             self._tray.hide()
@@ -328,14 +355,8 @@ class Controller(QObject):
     ) -> None:
         self._latest_snapshot = snapshot
         self.panel.update_device_status(status, snapshot)
-        self.overlay.set_connection_indicator(status.level, status.summary)
 
-        if not status.connected:
-            self.overlay.set_status_text(status.summary)
-            return
-
-        if snapshot is None:
-            self.overlay.set_status_text(f"{status.summary} · 等待手机打开 YouTube")
+        if not status.connected or snapshot is None:
             return
 
         if not self._manual_video_id and snapshot.title:
@@ -351,42 +372,29 @@ class Controller(QObject):
         if snap is None:
             return
         pos_ms = snap.estimated_position_ms()
-        self.overlay.set_playback_time(pos_ms, snap.is_playing)
         self.panel.update_playback_time(pos_ms, snap.is_playing)
-        if self.sync_engine.primary is not None:
-            primary_text, secondary_text = self.sync_engine.get_subtitles_at(pos_ms)
-            self._last_primary_text = primary_text
+
+        if self.sync_engine.primary is None:
+            return
+
+        idx = self.sync_engine.get_active_index_at(pos_ms)
+        self._last_active_idx = idx
+        if idx >= 0:
+            self.panel.highlight_transcript_index(idx)
+            primary_text = self.sync_engine.primary.cues[idx].text
+            secondary_text = self._index_translations.get(idx, "")
             if (
                 not secondary_text
-                and primary_text
                 and self.config.show_bilingual
                 and self.config.secondary_lang
                 and self.config.secondary_lang.lower() != "none"
-                and self.sync_engine.secondary is None
             ):
-                cached = self._translation_cache.get(primary_text)
-                if cached is not None:
-                    secondary_text = cached
-                elif primary_text != self._translating_text:
-                    self._translating_text = primary_text
-                    worker = LineTranslateThread(
-                        primary_text,
-                        target_lang=self.config.secondary_lang,
-                        proxy=self.config.proxy,
-                    )
-                    worker.translated_ready.connect(self._on_line_translated)
-                    self._track_worker(worker)
-                    worker.start()
+                self._ensure_window_translated(idx)
             self.overlay.set_subtitles(primary_text, secondary_text)
+        else:
+            self.overlay.set_subtitles("", "")
 
-    def _on_line_translated(self, original: str, translated: str) -> None:
-        if len(self._translation_cache) > 500:
-            self._translation_cache.clear()
-        self._translation_cache[original] = translated
-        if original == self._last_primary_text and self.config.show_bilingual:
-            self.overlay.set_subtitles(original, translated)
-
-    # --- Subtitle loading ---
+    # --- Subtitle loading & translation ---
 
     def _start_subtitle_load(
         self,
@@ -394,10 +402,14 @@ class Controller(QObject):
         artist: str = "",
         explicit_video_id: Optional[str] = None,
     ) -> None:
+        self._stop_full_translate()
         self.sync_engine.clear()
+        self._index_translations.clear()
+        self._pending_indices.clear()
+        self.panel.load_transcript_cues([])
+
         label = explicit_video_id or title or "未知视频"
         msg = f"正在匹配并加载字幕: {label[:40]}..."
-        self.overlay.set_status_text(msg)
         self.overlay.set_subtitles("正在匹配并加载 YouTube 字幕...", "")
         self.panel.update_subtitle_status(msg)
 
@@ -413,7 +425,6 @@ class Controller(QObject):
 
     def _on_subtitles_loaded(self, result: SubtitleFetchResult) -> None:
         if result.primary is None:
-            self.overlay.set_status_text(result.message)
             self.overlay.set_subtitles(result.message, "")
             self.panel.update_subtitle_status(result.message)
             return
@@ -424,13 +435,137 @@ class Controller(QObject):
             primary=result.primary,
             secondary=result.secondary,
         )
-        short_title = (
-            result.video_title[:40] + "…"
-            if len(result.video_title) > 40
-            else result.video_title
-        )
-        self.overlay.set_status_text(f"{short_title} · {result.message}")
+
+        # Populate initial translations from native secondary track if available
+        initial_map: Dict[int, str] = {}
+        if result.secondary is not None:
+            for idx, cue in enumerate(result.primary.cues):
+                mid = (cue.start_ms + cue.end_ms) // 2
+                sec_cue = result.secondary.cue_at(mid)
+                if sec_cue and sec_cue.text:
+                    initial_map[idx] = sec_cue.text
+
+        self._index_translations = dict(initial_map)
+        self._pending_indices.clear()
+
+        self.panel.load_transcript_cues(result.primary.cues, initial_map)
         self.panel.update_subtitle_status(result.message, video_title=result.video_title)
+
+        # Immediately translate a window around current playback position so Chinese appears right away
+        if (
+            self.config.show_bilingual
+            and self.config.secondary_lang
+            and self.config.secondary_lang.lower() != "none"
+            and not initial_map
+        ):
+            start_idx = 0
+            if self._latest_snapshot is not None:
+                cur_idx = self.sync_engine.get_active_index_at(
+                    self._latest_snapshot.estimated_position_ms()
+                )
+                if cur_idx >= 0:
+                    start_idx = cur_idx
+            self._ensure_window_translated(start_idx)
+
+    def _ensure_window_translated(self, center_idx: int, lookahead: int = 20) -> None:
+        """Translate a small batch starting around `center_idx` so live subtitles have zero lag."""
+        if self.sync_engine.primary is None or not self.sync_engine.video_id:
+            return
+        cues = self.sync_engine.primary.cues
+        start = max(0, center_idx - 2)
+        end = min(len(cues), center_idx + lookahead)
+
+        items: List[Tuple[int, str]] = []
+        for idx in range(start, end):
+            if idx not in self._index_translations and idx not in self._pending_indices:
+                self._pending_indices.add(idx)
+                items.append((idx, cues[idx].text))
+
+        if not items:
+            return
+
+        worker = BatchTranslateThread(
+            video_id=self.sync_engine.video_id,
+            items=items,
+            target_lang=self.config.secondary_lang,
+            proxy=self.config.proxy,
+            batch_size=20,
+        )
+        worker.chunk_translated.connect(self._on_chunk_translated)
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_toggle_full_translate(self) -> None:
+        if self._full_translate_worker is not None and self._full_translate_worker.isRunning():
+            self._stop_full_translate()
+            return
+
+        if self.sync_engine.primary is None or not self.sync_engine.video_id:
+            self.panel.update_subtitle_status("请先等待视频字幕加载完成")
+            return
+
+        target_lang = self.config.secondary_lang
+        if not target_lang or target_lang.lower() == "none":
+            target_lang = "zh-Hans"
+
+        cues: List[SubtitleCue] = self.sync_engine.primary.cues
+        # Prioritize from current playback position onward, then wrap around from 0
+        pivot = max(0, self._last_active_idx)
+        ordered_indices = list(range(pivot, len(cues))) + list(range(0, pivot))
+        items = [
+            (idx, cues[idx].text)
+            for idx in ordered_indices
+            if idx not in self._index_translations
+        ]
+        if not items:
+            self.panel.update_subtitle_status("全文字幕已全部翻译完成")
+            return
+
+        worker = BatchTranslateThread(
+            video_id=self.sync_engine.video_id,
+            items=items,
+            target_lang=target_lang,
+            proxy=self.config.proxy,
+            batch_size=25,
+        )
+        worker.chunk_translated.connect(self._on_chunk_translated)
+        worker.progress_updated.connect(self._on_full_translate_progress)
+        worker.finished.connect(self._on_full_translate_finished)
+        self._full_translate_worker = worker
+        self._track_worker(worker)
+        self.panel.set_full_translate_running(True, f"停止翻译 (0/{len(items)})")
+        worker.start()
+
+    def _stop_full_translate(self) -> None:
+        if self._full_translate_worker is not None:
+            self._full_translate_worker.cancel()
+            self._full_translate_worker = None
+        self.panel.set_full_translate_running(False)
+
+    def _on_full_translate_progress(self, done: int, total: int) -> None:
+        if self._full_translate_worker is not None:
+            self.panel.set_full_translate_running(True, f"停止翻译 ({done}/{total})")
+
+    def _on_full_translate_finished(self) -> None:
+        self._full_translate_worker = None
+        self.panel.set_full_translate_running(False)
+
+    def _on_chunk_translated(self, video_id: str, updates: Dict[int, str]) -> None:
+        if video_id != self.sync_engine.video_id:
+            return
+        for idx, text in updates.items():
+            self._index_translations[idx] = text
+            self._pending_indices.discard(idx)
+        self.panel.update_transcript_translations(updates)
+
+        # Immediately refresh floating overlay if active cue was just translated
+        if (
+            self._last_active_idx in updates
+            and self.sync_engine.primary is not None
+            and 0 <= self._last_active_idx < len(self.sync_engine.primary.cues)
+        ):
+            en = self.sync_engine.primary.cues[self._last_active_idx].text
+            self.overlay.set_subtitles(en, updates[self._last_active_idx])
 
     # --- Settings synchronization ---
 
@@ -438,16 +573,13 @@ class Controller(QObject):
         if not raw_text:
             self._manual_video_id = None
             self._active_media_key = ""
-            self.overlay.set_status_text("已恢复自动匹配模式")
             self.panel.update_subtitle_status("已恢复自动匹配模式")
             self.adb_thread.trigger_immediate_poll()
             return
 
         vid = extract_video_id(raw_text)
         if not vid:
-            msg = "无法识别该 YouTube 链接或 Video ID"
-            self.overlay.set_status_text(msg)
-            self.panel.update_subtitle_status(msg)
+            self.panel.update_subtitle_status("无法识别该 YouTube 链接或 Video ID")
             return
 
         self._manual_video_id = vid
@@ -465,17 +597,14 @@ class Controller(QObject):
     def _on_font_size_changed_from_overlay(self, _size: int) -> None:
         self.panel.sync_from_config(self.config)
 
-    def _on_opacity_changed_from_panel(self, opacity: float) -> None:
-        self.overlay.apply_opacity(opacity)
-
-    def _on_opacity_changed_from_overlay(self, _opacity: float) -> None:
-        self.panel.sync_from_config(self.config)
+    def _on_text_opacity_changed(self, opacity: float) -> None:
+        self.overlay.apply_text_opacity(opacity)
 
     def _on_bilingual_toggled(self, enabled: bool) -> None:
         self.overlay.apply_bilingual(enabled)
         self.panel.sync_from_config(self.config)
-        if enabled and self.sync_engine.video_id and self.sync_engine.secondary is None:
-            self._reload_current_subtitles()
+        if enabled and self._last_active_idx >= 0:
+            self._ensure_window_translated(self._last_active_idx)
 
     def _on_always_on_top_toggled(self, enabled: bool) -> None:
         self.overlay.apply_always_on_top(enabled)

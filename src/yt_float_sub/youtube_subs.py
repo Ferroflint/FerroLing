@@ -302,37 +302,93 @@ def fetch_subtitles(
     )
 
 
-def translate_line_fallback(
-    text: str, target_lang: str = "zh-Hans", proxy: str = ""
-) -> str:
-    """Lightweight single-line translation fallback when YouTube translation is blocked."""
-    cleaned = text.strip()
-    if not cleaned or not target_lang or target_lang.lower() == "none":
-        return ""
+def _normalize_google_lang(target_lang: str) -> str:
+    tl = target_lang.strip()
+    if tl.lower() in ("zh-hans", "zh-cn", "zh"):
+        return "zh-CN"
+    if tl.lower() in ("zh-hant", "zh-tw"):
+        return "zh-TW"
+    return tl
 
-    tl = target_lang
-    if tl.lower() == "zh-hans":
-        tl = "zh-CN"
-    elif tl.lower() == "zh-hant":
-        tl = "zh-TW"
 
-    url = (
-        "https://translate.googleapis.com/translate_a/single"
-        f"?client=gtx&sl=auto&tl={quote(tl)}&dt=t&q={quote(cleaned)}"
-    )
+def translate_batch(
+    texts: List[str], target_lang: str = "zh-Hans", proxy: str = ""
+) -> List[str]:
+    """Batch translate subtitle lines using clients5.google.com with MyMemory fallback."""
+    if not texts or not target_lang or target_lang.lower() == "none":
+        return [""] * len(texts)
+
+    tl = _normalize_google_lang(target_lang)
     effective_proxy = (
         proxy.strip()
         or os.environ.get("HTTPS_PROXY", "")
         or os.environ.get("HTTP_PROXY", "")
     )
     proxies = {"http": effective_proxy, "https": effective_proxy} if effective_proxy else None
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+    }
+
+    # Primary: clients5.google.com batch POST
     try:
-        resp = requests.get(url, timeout=4.0, proxies=proxies)
-        if resp.status_code != 200:
-            return ""
-        data = resp.json()
-        if isinstance(data, list) and data and isinstance(data[0], list):
-            return "".join(part[0] for part in data[0] if part and part[0]).strip()
+        resp = requests.post(
+            "https://clients5.google.com/translate_a/t",
+            params={"client": "dict-chrome-ex", "sl": "auto", "tl": tl},
+            data=[("q", t) for t in texts],
+            headers=headers,
+            proxies=proxies,
+            timeout=8.0,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, list) and len(data) == len(texts):
+                out: List[str] = []
+                for item in data:
+                    if isinstance(item, list) and item:
+                        out.append(str(item[0]).strip())
+                    elif isinstance(item, str):
+                        out.append(item.strip())
+                    else:
+                        out.append("")
+                return out
     except Exception:
+        pass
+
+    # Secondary fallback: MyMemory per-line
+    results: List[str] = []
+    for text in texts:
+        cleaned = text.strip()
+        if not cleaned:
+            results.append("")
+            continue
+        try:
+            r2 = requests.get(
+                "https://api.mymemory.translated.net/get",
+                params={"q": cleaned, "langpair": f"en|{tl}"},
+                headers=headers,
+                proxies=proxies,
+                timeout=5.0,
+            )
+            if r2.status_code == 200:
+                d2 = r2.json()
+                trans = (d2.get("responseData") or {}).get("translatedText") or ""
+                results.append(trans.strip())
+                continue
+        except Exception:
+            pass
+        results.append("")
+    return results
+
+
+def translate_line_fallback(
+    text: str, target_lang: str = "zh-Hans", proxy: str = ""
+) -> str:
+    """Single-line convenience wrapper over translate_batch."""
+    cleaned = text.strip()
+    if not cleaned:
         return ""
-    return ""
+    res = translate_batch([cleaned], target_lang=target_lang, proxy=proxy)
+    return res[0] if res else ""

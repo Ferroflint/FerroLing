@@ -18,9 +18,10 @@ class AppConfig:
     window_y: int = 760
     window_width: int = 920
     window_height: int = 160
-    primary_font_size: int = 22
-    secondary_font_size: int = 17
-    bg_opacity: float = 0.72  # 0.1 ~ 1.0
+    primary_font_size: int = 24
+    secondary_font_size: int = 19
+    text_opacity: float = 0.95  # 0.2 ~ 1.0
+    bg_opacity: float = 0.0  # 0.0 = pure text overlay
     always_on_top: bool = True
     locked: bool = False
     show_bilingual: bool = True

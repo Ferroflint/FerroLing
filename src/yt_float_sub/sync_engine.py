@@ -25,23 +25,26 @@ class SubtitleTrack:
     def __len__(self) -> int:
         return len(self.cues)
 
-    def cue_at(self, position_ms: int) -> Optional[SubtitleCue]:
-        """Return the active cue at `position_ms`, or None if between cues."""
+    def cue_index_at(self, position_ms: int) -> int:
+        """Return the index of the active cue at `position_ms`, or -1 if none."""
         if not self.cues:
-            return None
+            return -1
         idx = bisect_right(self._starts, position_ms) - 1
         if idx < 0:
-            return None
+            return -1
         cue = self.cues[idx]
         if cue.start_ms <= position_ms <= cue.end_ms:
-            return cue
-        # Some auto-generated tracks have tiny gaps or overlapping entries;
-        # check the immediately preceding cue if current already ended.
+            return idx
         if idx > 0:
             prev = self.cues[idx - 1]
             if prev.start_ms <= position_ms <= prev.end_ms:
-                return prev
-        return None
+                return idx - 1
+        return -1
+
+    def cue_at(self, position_ms: int) -> Optional[SubtitleCue]:
+        """Return the active cue at `position_ms`, or None if between cues."""
+        idx = self.cue_index_at(position_ms)
+        return self.cues[idx] if idx >= 0 else None
 
 
 class SyncEngine:
@@ -71,6 +74,12 @@ class SyncEngine:
         self.video_title = ""
         self.primary = None
         self.secondary = None
+
+    def get_active_index_at(self, position_ms: int) -> int:
+        if not self.primary:
+            return -1
+        adjusted = max(0, position_ms + self.offset_ms)
+        return self.primary.cue_index_at(adjusted)
 
     def get_subtitles_at(self, position_ms: int) -> Tuple[str, str]:
         """Return (primary_text, secondary_text) for the given playback position."""
