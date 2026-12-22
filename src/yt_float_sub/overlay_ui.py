@@ -55,13 +55,13 @@ class SubtitleOverlayWindow(QWidget):
     """
 
     font_size_changed = Signal(int)
-    hide_and_pause_requested = Signal()
+    right_click_play_pause_requested = Signal()
 
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
         self.config = config
 
-        self._primary_text = "左键按住拖动 · 滚轮调大小 · 点词复制 · 右键隐藏并暂停"
+        self._primary_text = "左键按住拖动 · 滚轮调大小 · 点词复制 · 右键播放/暂停"
         self._secondary_text = "等待手机播放 YouTube 视频..."
         self._word_boxes: List[_WordBox] = []
         self._hovered_word_idx: int = -1
@@ -190,10 +190,13 @@ class SubtitleOverlayWindow(QWidget):
         QApplication.clipboard().setText(full_text)
         self._show_toast("已复制整句字幕")
 
-    def _show_toast(self, text: str) -> None:
+    def show_toast(self, text: str) -> None:
         self._toast_text = text
         self._toast_timer.start()
         self.update()
+
+    def _show_toast(self, text: str) -> None:
+        self.show_toast(text)
 
     def _clear_toast(self) -> None:
         self._toast_text = ""
@@ -318,15 +321,9 @@ class SubtitleOverlayWindow(QWidget):
         bg_path = QPainterPath()
         bg_path.addRoundedRect(self.rect().adjusted(2, 2, -2, -2), 12, 12)
 
-        # Keep at least alpha=1 hit-test layer so right-click & drag never pass through transparent gaps
+        # Keep invisible alpha=1 hit-test layer only; draw visible box only if user sets bg_opacity > 0
         configured_bg_alpha = int(max(0.0, min(0.95, self.config.bg_opacity)) * 255)
-        if self._hovered:
-            paint_bg_alpha = max(55, configured_bg_alpha)
-            painter.fillPath(bg_path, QColor(15, 19, 28, paint_bg_alpha))
-            painter.setPen(QPen(QColor(148, 163, 184, 75), 1.0))
-            painter.drawPath(bg_path)
-        else:
-            painter.fillPath(bg_path, QColor(15, 19, 28, max(1, configured_bg_alpha)))
+        painter.fillPath(bg_path, QColor(15, 19, 28, max(1, configured_bg_alpha)))
 
         alpha = int(max(0.2, min(1.0, self.config.text_opacity)) * 255)
         shadow_alpha = int(alpha * 0.85)
@@ -398,12 +395,12 @@ class SubtitleOverlayWindow(QWidget):
                 return idx
         return -1
 
-    def _trigger_hide_and_pause(self) -> None:
+    def _trigger_right_click_play_pause(self) -> None:
         if self._right_click_guard:
             return
         self._right_click_guard = True
-        QTimer.singleShot(250, self._reset_right_click_guard)
-        self.hide_and_pause_requested.emit()
+        QTimer.singleShot(300, self._reset_right_click_guard)
+        self.right_click_play_pause_requested.emit()
 
     def _reset_right_click_guard(self) -> None:
         self._right_click_guard = False
@@ -425,7 +422,7 @@ class SubtitleOverlayWindow(QWidget):
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         event.accept()
-        self._trigger_hide_and_pause()
+        self._trigger_right_click_play_pause()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.RightButton:
@@ -480,7 +477,7 @@ class SubtitleOverlayWindow(QWidget):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.RightButton:
             event.accept()
-            self._trigger_hide_and_pause()
+            self._trigger_right_click_play_pause()
             return
 
         if event.button() == Qt.MouseButton.LeftButton:

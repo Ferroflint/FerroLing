@@ -312,7 +312,7 @@ class ControlPanelWindow(QMainWindow):
             "· 左键拖动位置\n"
             "· 滚轮调节字号\n"
             "· 点词一键复制\n"
-            "· 右键隐藏并暂停"
+            "· 右键暂停 / 播放"
         )
         guide.setObjectName("muted")
         guide.setStyleSheet(

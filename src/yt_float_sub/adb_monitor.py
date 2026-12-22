@@ -66,6 +66,7 @@ class PlaybackSnapshot:
 
 def _subprocess_kwargs() -> dict:
     kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
         "capture_output": True,
         "text": True,
         "encoding": "utf-8",
@@ -427,6 +428,10 @@ class AdbMonitor:
     def send_media_play(self, serial_override: str = "") -> Tuple[bool, str]:
         """Send KEYCODE_MEDIA_PLAY (126) to resume Android playback."""
         return self._send_media_keyevent(126, serial_override=serial_override)
+
+    def send_media_play_pause(self, serial_override: str = "") -> Tuple[bool, str]:
+        """Send KEYCODE_MEDIA_PLAY_PAUSE (85) to toggle Android playback."""
+        return self._send_media_keyevent(85, serial_override=serial_override)
 
     def poll_youtube(self) -> Tuple[Optional[PlaybackSnapshot], DeviceStatus]:
         """Poll current YouTube playback snapshot via `dumpsys media_session`."""

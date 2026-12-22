@@ -253,7 +253,7 @@ class SettingsView(QWidget):
         layout.addLayout(row1)
 
         row2 = QHBoxLayout()
-        self.chk_rc_pause = QCheckBox("右键悬浮字幕隐藏时，同步暂停手机 YouTube 播放")
+        self.chk_rc_pause = QCheckBox("右键悬浮字幕时切换手机 YouTube 播放 / 暂停")
         self.chk_rc_pause.toggled.connect(self._on_rc_pause_toggled)
         row2.addWidget(self.chk_rc_pause)
         row2.addStretch()

@@ -325,7 +325,9 @@ class Controller(QObject):
 
         # Overlay -> Controller
         self.overlay.font_size_changed.connect(self._on_font_size_changed_from_overlay)
-        self.overlay.hide_and_pause_requested.connect(self._on_overlay_right_click_hide_and_pause)
+        self.overlay.right_click_play_pause_requested.connect(
+            self._on_overlay_right_click_play_pause
+        )
 
     def show_panel(self) -> None:
         self.panel.show()
@@ -379,17 +381,17 @@ class Controller(QObject):
         self._track_worker(worker)
         worker.start()
 
-    def _on_overlay_right_click_hide_and_pause(self) -> None:
-        self.hide_overlay()
-        if (
-            self.config.right_click_pauses_phone
-            and self._latest_snapshot is not None
-            and self._latest_snapshot.is_playing
-        ):
+    def _on_overlay_right_click_play_pause(self) -> None:
+        if not self.config.right_click_pauses_phone:
+            return
+        if self._latest_snapshot is not None and self._latest_snapshot.is_playing:
             self._send_phone_media_action("pause")
-            self.panel.update_subtitle_status("已隐藏悬浮字幕并暂停手机播放")
+            self.overlay.show_toast("⏸ 已暂停手机播放")
+            self.panel.update_subtitle_status("已暂停手机播放")
         else:
-            self.panel.update_subtitle_status("已隐藏悬浮字幕")
+            self._send_phone_media_action("play")
+            self.overlay.show_toast("▶ 继续播放手机")
+            self.panel.update_subtitle_status("已恢复手机播放")
 
     def _on_toggle_phone_play_pause(self) -> None:
         if self._latest_snapshot is not None and self._latest_snapshot.is_playing:
