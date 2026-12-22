@@ -74,13 +74,6 @@ class SubtitleOverlayWindow(QWidget):
         self._did_drag = False
         self._right_click_guard = False
 
-        # Toast feedback ("已复制: xxx")
-        self._toast_text = ""
-        self._toast_timer = QTimer(self)
-        self._toast_timer.setSingleShot(True)
-        self._toast_timer.setInterval(1500)
-        self._toast_timer.timeout.connect(self._clear_toast)
-
         # Debounce geometry/config save
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -188,19 +181,6 @@ class SubtitleOverlayWindow(QWidget):
             parts = [self._primary_text.strip()]
         full_text = "\n".join(parts)
         QApplication.clipboard().setText(full_text)
-        self._show_toast("已复制整句字幕")
-
-    def show_toast(self, text: str) -> None:
-        self._toast_text = text
-        self._toast_timer.start()
-        self.update()
-
-    def _show_toast(self, text: str) -> None:
-        self.show_toast(text)
-
-    def _clear_toast(self) -> None:
-        self._toast_text = ""
-        self.update()
 
     # --- Layout & Painting ---
 
@@ -370,23 +350,6 @@ class SubtitleOverlayWindow(QWidget):
                 )
                 y += sec_h
 
-        # 3. Draw copy feedback toast
-        if self._toast_text:
-            t_font = QFont(self.config.font_family or "Microsoft YaHei UI", 11)
-            t_font.setBold(True)
-            painter.setFont(t_font)
-            tfm = QFontMetrics(t_font)
-            tw = tfm.horizontalAdvance(self._toast_text) + 22
-            th = tfm.height() + 10
-            tx = (self.width() - tw) // 2
-            ty = max(4, self.height() - th - 4)
-            toast_rect = QRect(tx, ty, tw, th)
-            tp = QPainterPath()
-            tp.addRoundedRect(toast_rect, 10, 10)
-            painter.fillPath(tp, QColor(34, 197, 94, 220))
-            painter.setPen(QColor(255, 255, 255, 255))
-            painter.drawText(toast_rect, Qt.AlignmentFlag.AlignCenter, self._toast_text)
-
     # --- Mouse & Wheel Interactions ---
 
     def _hit_test_word(self, pos: QPoint) -> int:
@@ -486,7 +449,6 @@ class SubtitleOverlayWindow(QWidget):
                 if hit >= 0:
                     word = self._word_boxes[hit].copy_text
                     QApplication.clipboard().setText(word)
-                    self._show_toast(f"已复制词汇: {word}")
             elif self._did_drag:
                 self._save_timer.start()
             self._press_pos = None

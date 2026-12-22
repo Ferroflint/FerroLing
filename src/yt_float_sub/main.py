@@ -386,12 +386,8 @@ class Controller(QObject):
             return
         if self._latest_snapshot is not None and self._latest_snapshot.is_playing:
             self._send_phone_media_action("pause")
-            self.overlay.show_toast("⏸ 已暂停手机播放")
-            self.panel.update_subtitle_status("已暂停手机播放")
         else:
             self._send_phone_media_action("play")
-            self.overlay.show_toast("▶ 继续播放手机")
-            self.panel.update_subtitle_status("已恢复手机播放")
 
     def _on_toggle_phone_play_pause(self) -> None:
         if self._latest_snapshot is not None and self._latest_snapshot.is_playing:
