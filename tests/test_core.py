@@ -1,0 +1,117 @@
+"""Unit tests for ADB MediaSession parsing, video ID extraction, and subtitle sync."""
+
+import unittest
+
+from yt_float_sub.adb_monitor import (
+    STATE_PAUSED,
+    STATE_PLAYING,
+    parse_media_session_dump,
+)
+from yt_float_sub.sync_engine import SubtitleCue, SubtitleTrack, SyncEngine
+from yt_float_sub.youtube_subs import extract_video_id
+
+
+SAMPLE_DUMPSYS_PLAYING = """
+MEDIA SESSION SERVICE (dumpsys media_session)
+
+Sessions Stack - have 2 sessions:
+    com.spotify.music/SpotifySession (userId=0)
+      ownerPid=10234, ownerUid=10250, userId=0
+      package=com.spotify.music
+      active=false
+      state=PlaybackState {state=2, position=45000, buffered position=0, speed=1.0, updated=123456}
+      metadata: size=4, description=Some Song, Some Artist, Album
+    com.google.android.youtube/YouTubeSession (userId=0)
+      ownerPid=21980, ownerUid=10199, userId=0
+      package=com.google.android.youtube
+      active=true
+      state=PlaybackState {state=PLAYING(3), position=65200, buffered position=120000, speed=1.25, updated=999999}
+      metadata: size=5, description=How Transformers Work, 3Blue1Brown, null
+"""
+
+SAMPLE_DUMPSYS_PAUSED = """
+Sessions Stack - have 1 sessions:
+    com.google.android.youtube/YouTubeSession (userId=0)
+      package=com.google.android.youtube
+      active=true
+      state=PlaybackState {state=2, position=12000, buffered position=50000, speed=1.0, updated=888888}
+      metadata: size=5, description=Python Asyncio Deep Dive, Corey Schafer, null
+"""
+
+
+class TestAdbParser(unittest.TestCase):
+    def test_parse_playing_session_and_interpolation(self) -> None:
+        snap = parse_media_session_dump(SAMPLE_DUMPSYS_PLAYING, now_monotonic=100.0)
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        self.assertEqual(snap.package, "com.google.android.youtube")
+        self.assertEqual(snap.title, "How Transformers Work")
+        self.assertEqual(snap.artist, "3Blue1Brown")
+        self.assertTrue(snap.is_playing)
+        self.assertEqual(snap.state_code, STATE_PLAYING)
+        self.assertEqual(snap.position_ms, 65200)
+        self.assertAlmostEqual(snap.speed, 1.25)
+
+        # 2 seconds later at 1.25x speed => +2500 ms
+        self.assertEqual(snap.estimated_position_ms(now_monotonic=102.0), 67700)
+
+    def test_parse_paused_session_does_not_advance(self) -> None:
+        snap = parse_media_session_dump(SAMPLE_DUMPSYS_PAUSED, now_monotonic=50.0)
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        self.assertFalse(snap.is_playing)
+        self.assertEqual(snap.state_code, STATE_PAUSED)
+        self.assertEqual(snap.title, "Python Asyncio Deep Dive")
+        self.assertEqual(snap.artist, "Corey Schafer")
+        self.assertEqual(snap.estimated_position_ms(now_monotonic=60.0), 12000)
+
+
+class TestVideoIdExtraction(unittest.TestCase):
+    def test_extract_various_formats(self) -> None:
+        self.assertEqual(
+            extract_video_id("https://www.youtube.com/watch?v=aircAruvnKk&t=10s"),
+            "aircAruvnKk",
+        )
+        self.assertEqual(
+            extract_video_id("https://youtu.be/aircAruvnKk?si=abc"),
+            "aircAruvnKk",
+        )
+        self.assertEqual(
+            extract_video_id("https://youtube.com/shorts/dQw4w9WgXcQ"),
+            "dQw4w9WgXcQ",
+        )
+        self.assertEqual(extract_video_id("dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+        self.assertIsNone(extract_video_id("not a link"))
+
+
+class TestSyncEngine(unittest.TestCase):
+    def test_bilingual_lookup_and_offset(self) -> None:
+        primary = SubtitleTrack(
+            [
+                SubtitleCue(1000, 3000, "Hello world"),
+                SubtitleCue(3500, 6000, "Second line"),
+            ],
+            language="en",
+        )
+        secondary = SubtitleTrack(
+            [
+                SubtitleCue(1000, 3000, "你好世界"),
+                SubtitleCue(3500, 6000, "第二行"),
+            ],
+            language="zh-Hans",
+        )
+        engine = SyncEngine()
+        engine.load_tracks("vid123", "Demo", primary, secondary)
+
+        self.assertEqual(engine.get_subtitles_at(500), ("", ""))
+        self.assertEqual(engine.get_subtitles_at(1500), ("Hello world", "你好世界"))
+        self.assertEqual(engine.get_subtitles_at(3200), ("", ""))
+        self.assertEqual(engine.get_subtitles_at(4000), ("Second line", "第二行"))
+
+        # Apply +500ms offset: 3200 + 500 = 3700 => Second line
+        engine.offset_ms = 500
+        self.assertEqual(engine.get_subtitles_at(3200), ("Second line", "第二行"))
+
+
+if __name__ == "__main__":
+    unittest.main()
