@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPropertyAnimation, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -19,8 +19,6 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtWidgets import QApplication, QWidget
-
-from PySide6.QtCore import QPropertyAnimation
 
 from .chameleon import sample
 from .config import AppConfig
@@ -100,19 +98,32 @@ class SubtitleOverlayWindow(QWidget):
         )
         self.setMinimumSize(420, 90)
         self.setMouseTracking(True)
-        self._normal_pos = None
+        self._normal_pos: Optional[QPoint] = None
+        self._auto_placed: bool = False
+        self._auto_target: Optional[QPoint] = None
+        self._programmatic_move: bool = False
         self._candidate = None
         self._masks = []
         self._slide = QPropertyAnimation(self, b"pos", self)
         self._slide.setDuration(240)
+        self._slide.finished.connect(self._on_slide_finished)
         self._scan = QTimer(self)
         self._scan.setInterval(1200)
         self._scan.timeout.connect(self._adapt)
         self._sync_mode()
 
+    def _on_slide_finished(self) -> None:
+        self._programmatic_move = False
+
+    def _stop_slide(self) -> None:
+        self._slide.stop()
+        self._programmatic_move = False
+
     def _sync_mode(self):
         if self.config.chameleon and self._normal_pos is None:
             self._normal_pos = self.pos()
+            self._auto_placed = False
+            self._auto_target = None
             self._auto_adjust_height()
         if self.config.chameleon and self.config.auto_place:
             if not self._scan.isActive():
@@ -120,11 +131,20 @@ class SubtitleOverlayWindow(QWidget):
                 QTimer.singleShot(0, self._adapt)
         else:
             self._scan.stop()
-            self._slide.stop()
+            self._stop_slide()
             self._candidate = None
         if not self.config.chameleon and self._normal_pos is not None:
-            self.move(self._normal_pos)
+            restore_pos = self._normal_pos
+            should_restore = self._auto_placed
             self._normal_pos = None
+            self._auto_placed = False
+            self._auto_target = None
+            if should_restore and restore_pos != self.pos():
+                self._programmatic_move = True
+                try:
+                    self.move(restore_pos)
+                finally:
+                    self._programmatic_move = False
 
     def _adapt(self):
         if (not self._scan.isActive() or not self.isVisible() or not self.screen()
@@ -136,6 +156,9 @@ class SubtitleOverlayWindow(QWidget):
         if target == self.pos():
             self._candidate = None
         elif target == self._candidate:
+            self._auto_placed = True
+            self._auto_target = target
+            self._programmatic_move = True
             self._slide.setStartValue(self.pos())
             self._slide.setEndValue(target)
             self._slide.start()
@@ -194,17 +217,20 @@ class SubtitleOverlayWindow(QWidget):
     def apply_always_on_top(self, enabled: bool) -> None:
         self.config.always_on_top = enabled
         was_visible = self.isVisible()
-        if self.config.chameleon:
-            self.config.save()
-            return
         geom = self.geometry()
-        self._init_window_flags()
-        self.setGeometry(geom)
-        if was_visible:
-            self.show()
+        self._programmatic_move = True
+        try:
+            self._init_window_flags()
+            self.setGeometry(geom)
+            if was_visible:
+                self.show()
+        finally:
+            self._programmatic_move = False
         self._save_timer.start()
 
     def reset_position(self) -> None:
+        self._stop_slide()
+        self._candidate = None
         screen = QApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry()
@@ -215,6 +241,10 @@ class SubtitleOverlayWindow(QWidget):
             self.setGeometry(x, y, w, h)
         else:
             self.setGeometry(200, 720, 940, 150)
+        if self.config.chameleon:
+            self._normal_pos = self.pos()
+            self._auto_placed = False
+            self._auto_target = None
         self._persist_geometry()
 
     def copy_full_subtitle(self) -> None:
@@ -254,9 +284,10 @@ class SubtitleOverlayWindow(QWidget):
         line_h = fm.height() + max(0, self.config.line_spacing)
         max_line_w = max(200, width - 40)
 
+        prefix = ""
         if self.config.chameleon:
-            text = {2: "// ", 3: "[log] "}.get(self.config.chameleon_style, "") + text
-        tokens = text.split()
+            prefix = {2: "//", 3: "[log]"}.get(self.config.chameleon_style, "")
+        tokens = ([prefix] if prefix else []) + text.split()
         lines: List[List[Tuple[str, int]]] = []
         current_line: List[Tuple[str, int]] = []
         current_w = 0
@@ -275,13 +306,18 @@ class SubtitleOverlayWindow(QWidget):
             lines.append(current_line)
 
         boxes: List[_WordBox] = []
+        is_prefix = bool(prefix)
         y = top_y
         for line in lines:
             total_w = sum(w for _, w in line) + space_w * max(0, len(line) - 1)
             x = 16 if self.config.chameleon else (width - total_w) // 2
             for tok, tw in line:
                 rect = QRect(x, y, tw, fm.height())
-                copy_word = _clean_word_for_copy(tok) or tok
+                if is_prefix:
+                    copy_word = ""
+                    is_prefix = False
+                else:
+                    copy_word = _clean_word_for_copy(tok) or tok
                 boxes.append(_WordBox(rect=rect, display_text=tok, copy_text=copy_word))
                 x += tw + space_w
             y += line_h
@@ -424,7 +460,7 @@ class SubtitleOverlayWindow(QWidget):
 
     def _hit_test_word(self, pos: QPoint) -> int:
         for idx, box in enumerate(self._word_boxes):
-            if box.rect.adjusted(-2, -2, 2, 2).contains(pos):
+            if box.copy_text and box.rect.adjusted(-2, -2, 2, 2).contains(pos):
                 return idx
         return -1
 
@@ -471,6 +507,8 @@ class SubtitleOverlayWindow(QWidget):
             return
 
         if event.button() == Qt.MouseButton.LeftButton:
+            self._stop_slide()
+            self._candidate = None
             self._press_pos = event.position().toPoint()
             self._press_global = event.globalPosition().toPoint()
             self._drag_offset = self._press_global - self.frameGeometry().topLeft()
@@ -560,17 +598,33 @@ class SubtitleOverlayWindow(QWidget):
         event.accept()
 
     def moveEvent(self, event) -> None:  # noqa: N802
+        if self._programmatic_move:
+            super().moveEvent(event)
+            return
+        if self._auto_placed and self._auto_target is not None and self.pos() == self._auto_target:
+            super().moveEvent(event)
+            return
+        if self.config.chameleon:
+            self._normal_pos = self.pos()
+            self._auto_placed = False
+            self._auto_target = None
         self._save_timer.start()
         super().moveEvent(event)
 
     def _persist_geometry(self) -> None:
         geom = self.geometry()
-        self.config.window_x = geom.x()
-        self.config.window_y = geom.y()
+        if self.config.chameleon and self._auto_placed and self._normal_pos is not None:
+            self.config.window_x = self._normal_pos.x()
+            self.config.window_y = self._normal_pos.y()
+        else:
+            self.config.window_x = geom.x()
+            self.config.window_y = geom.y()
         self.config.window_width = geom.width()
         self.config.window_height = geom.height()
         self.config.save()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._scan.stop()
+        self._stop_slide()
         self._persist_geometry()
         super().closeEvent(event)

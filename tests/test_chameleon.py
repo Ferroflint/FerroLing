@@ -111,3 +111,103 @@ class ChameleonTests(unittest.TestCase):
         rows = [y for y in range(120) if canvas.pixelColor(60, y).alpha()]
         self.assertTrue(rows)
         self.assertEqual(canvas.pixelColor(60, (min(rows) + max(rows)) // 2).alpha(), 0)
+
+    @patch.object(AppConfig, "save")
+    def test_always_on_top_updates_flags_in_chameleon_mode(self, save):
+        from PySide6.QtCore import Qt
+        overlay = SubtitleOverlayWindow(AppConfig(chameleon=True, always_on_top=True))
+        overlay.show()
+        self.assertTrue(bool(overlay.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+        overlay.apply_always_on_top(False)
+        self.assertFalse(bool(overlay.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+        overlay.apply_always_on_top(True)
+        self.assertTrue(bool(overlay.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+        overlay.close()
+
+    @patch.object(AppConfig, "save")
+    @patch("yt_float_sub.overlay_ui.sample")
+    def test_manual_move_reset_and_auto_place_persistence(self, sample, save):
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        config = AppConfig(window_x=100, window_y=120)
+        overlay = SubtitleOverlayWindow(config)
+        overlay.show()
+        original = overlay.pos()
+        target = original + QPoint(35, 45)
+        sample.return_value = target
+
+        # Enable chameleon + auto-place and slide to target.
+        config.chameleon = True
+        config.auto_place = True
+        overlay.apply_appearance()
+        overlay._hovered = False
+        overlay._adapt()
+        overlay._adapt()
+        overlay._slide.setCurrentTime(overlay._slide.duration())
+        self.app.processEvents()
+        self.assertEqual(overlay.pos(), target)
+
+        # Persisting geometry while auto-placed must keep the original base position.
+        overlay._persist_geometry()
+        self.assertEqual((config.window_x, config.window_y), (original.x(), original.y()))
+
+        # Left-press during an active slide must stop the animation.
+        next_target = target + QPoint(20, 20)
+        sample.return_value = next_target
+        overlay._adapt()
+        overlay._adapt()
+        self.assertEqual(overlay._slide.state(), overlay._slide.State.Running)
+        press = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(10, 10),
+            QPointF(overlay.pos().x() + 10, overlay.pos().y() + 10),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        overlay.mousePressEvent(press)
+        self.assertEqual(overlay._slide.state(), overlay._slide.State.Stopped)
+        overlay._press_pos = None
+
+        # User manual reposition in chameleon mode must stick when exiting chameleon mode.
+        user_pos = original + QPoint(80, 60)
+        overlay.move(user_pos)
+        self.app.processEvents()
+        config.chameleon = False
+        overlay.apply_appearance()
+        self.assertEqual(overlay.pos(), user_pos)
+
+        # Reset position while in chameleon mode must also stick after exiting.
+        config.chameleon = True
+        overlay.apply_appearance()
+        overlay.reset_position()
+        reset_pos = overlay.pos()
+        config.chameleon = False
+        overlay.apply_appearance()
+        self.assertEqual(overlay.pos(), reset_pos)
+        overlay.close()
+
+    def test_decorative_prefix_not_hit_tested_for_copy(self):
+        for style, expected_prefix in ((2, "//"), (3, "[log]")):
+            overlay = SubtitleOverlayWindow(AppConfig(chameleon=True, chameleon_style=style))
+            overlay.set_subtitles("Example text", "")
+            overlay.grab()
+            self.assertEqual(overlay._word_boxes[0].display_text, expected_prefix)
+            self.assertEqual(overlay._word_boxes[0].copy_text, "")
+            self.assertEqual(overlay._hit_test_word(overlay._word_boxes[0].rect.center()), -1)
+            self.assertEqual(overlay._hit_test_word(overlay._word_boxes[1].rect.center()), 1)
+            self.assertEqual(overlay._word_boxes[1].copy_text, "Example")
+            overlay.close()
+
+    @patch.object(AppConfig, "save")
+    def test_sync_from_config_blocks_chameleon_signals(self, save):
+        panel = ControlPanelWindow(AppConfig())
+        emitted = []
+        panel.settings_view.appearance_changed.connect(lambda: emitted.append(True))
+        panel.sync_from_config(AppConfig(chameleon=True, auto_place=True))
+        self.assertTrue(panel.btn_chameleon.isChecked())
+        self.assertTrue(panel.btn_auto_place.isEnabled())
+        self.assertTrue(panel.btn_auto_place.isChecked())
+        self.assertEqual(emitted, [])
+        panel.hide()

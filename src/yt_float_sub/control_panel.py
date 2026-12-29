@@ -534,16 +534,20 @@ class ControlPanelWindow(QMainWindow):
         btn_refresh.setStyleSheet("padding: 4px 10px; font-size: 12px;")
         btn_refresh.clicked.connect(self.refresh_connection_requested.emit)
         top_layout.addWidget(btn_refresh)
+        chameleon_btn_qss = (
+            "QPushButton { padding: 4px 10px; font-size: 12px; }"
+            "QPushButton:checked { background: #176951; border-color: #1F8A6B; color: white; }"
+        )
         self.btn_chameleon = QPushButton("变色龙")
         self.btn_chameleon.setCheckable(True)
         self.btn_chameleon.setToolTip(self.settings_view.chk_chameleon.toolTip())
-        self.btn_chameleon.setStyleSheet("QPushButton:checked {background:#176951;color:white;}")
+        self.btn_chameleon.setStyleSheet(chameleon_btn_qss)
         self.btn_chameleon.toggled.connect(self.settings_view.chk_chameleon.setChecked)
         self.settings_view.chk_chameleon.toggled.connect(self.btn_chameleon.setChecked)
         top_layout.addWidget(self.btn_chameleon)
         self.btn_auto_place = QPushButton("自动找空白")
         self.btn_auto_place.setCheckable(True)
-        self.btn_auto_place.setStyleSheet(self.btn_chameleon.styleSheet())
+        self.btn_auto_place.setStyleSheet(chameleon_btn_qss)
         self.btn_auto_place.setToolTip("变色龙模式下自动移到空白区域。关闭后仍可手动拖动。")
         self.btn_chameleon.toggled.connect(self.btn_auto_place.setEnabled)
         self.btn_auto_place.clicked.connect(self._toggle_auto_place)
@@ -672,9 +676,13 @@ class ControlPanelWindow(QMainWindow):
     def sync_from_config(self, config: AppConfig) -> None:
         self.config = config
         self.settings_view.sync_from_config(config)
+        self.btn_chameleon.blockSignals(True)
         self.btn_chameleon.setChecked(config.chameleon)
+        self.btn_chameleon.blockSignals(False)
+        self.btn_auto_place.blockSignals(True)
         self.btn_auto_place.setEnabled(config.chameleon)
         self.btn_auto_place.setChecked(config.auto_place)
+        self.btn_auto_place.blockSignals(False)
         self.update_offset_display(config.offset_ms)
         self.apply_focus_styles()
 
