@@ -230,6 +230,17 @@ class SettingsView(QWidget):
         shadow_row.addWidget(self.chk_shadow)
         shadow_row.addStretch()
         layout.addLayout(shadow_row)
+        row = QHBoxLayout()
+        self.chk_chameleon = QCheckBox("变色龙模式")
+        self.chk_chameleon.setToolTip("透明字心，浅浮雕轮廓。只有开启自动找空白才会采样屏幕。")
+        self.chameleon_style = QComboBox()
+        self.chameleon_style.addItems(["常规字体", "等宽字体", "等宽 · //", "等宽 · [log]"])
+        self.chk_chameleon.toggled.connect(self._update_chameleon)
+        self.chameleon_style.currentIndexChanged.connect(self._update_chameleon)
+        row.addWidget(self.chk_chameleon)
+        row.addWidget(self.chameleon_style)
+        row.addStretch()
+        layout.addLayout(row)
         return card
 
     def _build_behavior_card(self) -> QFrame:
@@ -368,6 +379,7 @@ class SettingsView(QWidget):
         )
 
         for chk, val in (
+            (self.chk_chameleon, config.chameleon),
             (self.chk_shadow, config.text_shadow_enabled),
             (self.chk_top, config.always_on_top),
             (self.chk_lock, config.locked),
@@ -378,6 +390,9 @@ class SettingsView(QWidget):
             chk.setChecked(val)
             chk.blockSignals(False)
 
+        self.chameleon_style.blockSignals(True)
+        self.chameleon_style.setCurrentIndex(config.chameleon_style)
+        self.chameleon_style.blockSignals(False)
         self._select_combo_data(self.conn_mode_combo, config.connection_mode)
         self.ferroling_host_input.setText(config.ferroling_host)
         self._select_combo_data(self.primary_lang_combo, config.primary_lang)
@@ -465,6 +480,11 @@ class SettingsView(QWidget):
     def _on_bg_opacity_changed(self, val: int) -> None:
         self.bg_opacity_lbl.setText(f"{val}%")
         self.config.bg_opacity = val / 100.0
+        self.appearance_changed.emit()
+
+    def _update_chameleon(self):
+        self.config.chameleon = self.chk_chameleon.isChecked()
+        self.config.chameleon_style = self.chameleon_style.currentIndex()
         self.appearance_changed.emit()
 
     def _on_shadow_toggled(self, checked: bool) -> None:
