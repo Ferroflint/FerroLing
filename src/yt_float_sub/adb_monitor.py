@@ -311,6 +311,16 @@ class AdbMonitor:
         self.serial = serial.strip()
         self.packages = tuple(packages)
         self.timeout_sec = timeout_sec
+        self._last_wireless_serial: str = self.serial if ":" in self.serial else ""
+        self._last_wireless_reconnect_ts: float = 0.0
+
+    def remember_wireless_serial(self, address: str) -> None:
+        target = address.strip()
+        if not target:
+            return
+        if ":" not in target:
+            target = f"{target}:5555"
+        self._last_wireless_serial = target
 
     def _base_cmd(self, serial_override: str = "") -> List[str]:
         cmd = [self.adb_path]
@@ -319,7 +329,26 @@ class AdbMonitor:
             cmd.extend(["-s", target])
         return cmd
 
-    def check_connection(self) -> DeviceStatus:
+    def _try_auto_reconnect_wireless(
+        self, target: str, is_offline: bool = False
+    ) -> bool:
+        now = time.monotonic()
+        if now - self._last_wireless_reconnect_ts < 6.0:
+            return False
+        self._last_wireless_reconnect_ts = now
+        if is_offline:
+            try:
+                subprocess.run(
+                    [self.adb_path, "disconnect", target],
+                    timeout=3.0,
+                    **_subprocess_kwargs(),
+                )
+            except Exception:
+                pass
+        ok, _ = self.connect_wireless(target)
+        return ok
+
+    def check_connection(self, allow_auto_reconnect: bool = True) -> DeviceStatus:
         """Inspect connected Android devices and return structured status."""
         try:
             proc = subprocess.run(
@@ -359,29 +388,16 @@ class AdbMonitor:
             )
 
         devices = parse_adb_devices_output(proc.stdout)
-        if not devices:
-            return DeviceStatus(
-                connected=False,
-                level="error",
-                summary="未检测到安卓手机",
-                detail="请用 USB 连接手机并开启「USB 调试」，或点击「无线连接」输入手机 IP。",
-            )
-
         target_devices = devices
         if self.serial:
             target_devices = [d for d in devices if d[0] == self.serial]
-            if not target_devices:
-                return DeviceStatus(
-                    connected=False,
-                    level="error",
-                    summary=f"未找到设备 {self.serial}",
-                    detail="请检查设备连接或清空指定序列号。",
-                )
 
         ready = [d for d in target_devices if d[1] == "device"]
         if ready:
             serial, _, model = ready[0]
             is_wireless = ":" in serial
+            if is_wireless:
+                self._last_wireless_serial = serial
             mode_label = "无线" if is_wireless else "USB"
             display_name = model or serial
             return DeviceStatus(
@@ -394,6 +410,40 @@ class AdbMonitor:
                 is_wireless=is_wireless,
             )
 
+        offline = [d for d in target_devices if d[1] == "offline"]
+        if allow_auto_reconnect:
+            wireless_target = ""
+            is_offline_target = False
+            offline_wireless = [d[0] for d in offline if ":" in d[0]]
+            if offline_wireless:
+                wireless_target = offline_wireless[0]
+                is_offline_target = True
+            elif self.serial and ":" in self.serial:
+                wireless_target = self.serial
+            elif self._last_wireless_serial:
+                wireless_target = self._last_wireless_serial
+
+            if wireless_target and self._try_auto_reconnect_wireless(
+                wireless_target, is_offline=is_offline_target
+            ):
+                return self.check_connection(allow_auto_reconnect=False)
+
+        if not devices:
+            return DeviceStatus(
+                connected=False,
+                level="error",
+                summary="未检测到安卓手机",
+                detail="请用 USB 连接手机并开启「USB 调试」，或点击「无线连接」输入手机 IP。",
+            )
+
+        if self.serial and not target_devices:
+            return DeviceStatus(
+                connected=False,
+                level="error",
+                summary=f"未找到设备 {self.serial}",
+                detail="请检查设备连接或清空指定序列号。",
+            )
+
         unauth = [d for d in target_devices if d[1] == "unauthorized"]
         if unauth:
             return DeviceStatus(
@@ -404,7 +454,6 @@ class AdbMonitor:
                 serial=unauth[0][0],
             )
 
-        offline = [d for d in target_devices if d[1] == "offline"]
         if offline:
             return DeviceStatus(
                 connected=False,
@@ -439,6 +488,8 @@ class AdbMonitor:
             ok = proc.returncode == 0 and (
                 "connected to" in out.lower() or "already connected" in out.lower()
             )
+            if ok:
+                self._last_wireless_serial = target
             return ok, out or ("连接成功" if ok else "连接失败")
         except FileNotFoundError:
             return False, f"找不到 ADB（{self.adb_path}）"

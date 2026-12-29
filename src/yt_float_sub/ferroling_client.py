@@ -14,6 +14,8 @@ from .adb_monitor import DEFAULT_YOUTUBE_PACKAGES, DeviceStatus, PlaybackSnapsho
 
 FERROLING_TCP_PORT = 48765
 FERROLING_UDP_PORT = 48766
+HEARTBEAT_TIMEOUT_SEC = 6.0
+RECV_POLL_TIMEOUT_SEC = 2.0
 
 
 def parse_ferroling_sessions_payload(
@@ -144,11 +146,19 @@ class FerroLingClient:
         manual_host: str = "",
         port: int = FERROLING_TCP_PORT,
         on_update: Optional[Callable[[List[PlaybackSnapshot], DeviceStatus], None]] = None,
+        heartbeat_timeout_sec: float = HEARTBEAT_TIMEOUT_SEC,
+        recv_timeout_sec: float = RECV_POLL_TIMEOUT_SEC,
+        connect_timeout_sec: float = 3.0,
+        reconnect_backoff_sec: float = 1.0,
     ) -> None:
         self.packages = tuple(packages)
         self.manual_host = manual_host.strip()
         self.port = port
         self.on_update = on_update
+        self.heartbeat_timeout_sec = max(0.2, float(heartbeat_timeout_sec))
+        self.recv_timeout_sec = max(0.05, min(float(recv_timeout_sec), self.heartbeat_timeout_sec))
+        self.connect_timeout_sec = max(0.2, float(connect_timeout_sec))
+        self.reconnect_backoff_sec = max(0.05, float(reconnect_backoff_sec))
 
         self._running = False
         self._discovered_host: str = ""
@@ -157,7 +167,11 @@ class FerroLingClient:
         self._sock: Optional[socket.socket] = None
         self._connected = False
         self._connected_host = ""
+        self._connected_port = port
         self._device_name = ""
+        self._last_rx_ts: float = 0.0
+        self._last_scan_ts: float = 0.0
+        self._reconnect_event = threading.Event()
 
     @property
     def is_connected(self) -> bool:
@@ -168,11 +182,21 @@ class FerroLingClient:
         if new_host != self.manual_host:
             self.manual_host = new_host
             self._close_socket()
+            self._reconnect_event.set()
+
+    def reconnect(self, clear_discovered: bool = True) -> None:
+        """Force closing current TCP link and immediately rediscover/reconnect."""
+        if clear_discovered and not self.manual_host:
+            self._discovered_host = ""
+        self._last_scan_ts = 0.0
+        self._close_socket()
+        self._reconnect_event.set()
 
     def start(self) -> None:
         if self._running:
             return
         self._running = True
+        self._reconnect_event.clear()
         threading.Thread(
             target=self._udp_discovery_loop, name="FerroLing-UDP", daemon=True
         ).start()
@@ -183,16 +207,35 @@ class FerroLingClient:
     def stop(self) -> None:
         self._running = False
         self._close_socket()
+        self._reconnect_event.set()
 
-    def _close_socket(self) -> None:
+    def _close_socket(self, expected_sock: Optional[socket.socket] = None) -> None:
+        sock_to_close: Optional[socket.socket] = None
         with self._sock_lock:
-            if self._sock is not None:
-                try:
-                    self._sock.close()
-                except Exception:
-                    pass
+            if self._sock is not None and (
+                expected_sock is None or self._sock is expected_sock
+            ):
+                sock_to_close = self._sock
                 self._sock = None
-        self._connected = False
+                self._connected = False
+            elif expected_sock is not None and expected_sock is not self._sock:
+                sock_to_close = expected_sock
+
+        if sock_to_close is not None:
+            try:
+                sock_to_close.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock_to_close.close()
+            except Exception:
+                pass
+
+    def _sleep_or_wake(self, seconds: float) -> None:
+        if not self._running or seconds <= 0:
+            return
+        self._reconnect_event.wait(timeout=seconds)
+        self._reconnect_event.clear()
 
     def send_command(self, action: str, package: str = "", position_ms: int = 0) -> bool:
         payload = (
@@ -208,6 +251,7 @@ class FerroLingClient:
             + "\n"
         ).encode("utf-8")
 
+        failed_sock: Optional[socket.socket] = None
         with self._sock_lock:
             if self._sock is None:
                 return False
@@ -215,7 +259,12 @@ class FerroLingClient:
                 self._sock.sendall(payload)
                 return True
             except Exception:
-                return False
+                failed_sock = self._sock
+
+        if failed_sock is not None:
+            self._close_socket(expected_sock=failed_sock)
+            self._reconnect_event.set()
+        return False
 
     def _udp_discovery_loop(self) -> None:
         udp: Optional[socket.socket] = None
@@ -234,8 +283,19 @@ class FerroLingClient:
                 try:
                     obj = json.loads(data.decode("utf-8", errors="replace"))
                     if obj.get("type") == "ferroling_beacon":
-                        self._discovered_host = addr[0]
-                        self._discovered_port = int(obj.get("port") or FERROLING_TCP_PORT)
+                        new_host = addr[0]
+                        new_port = int(obj.get("port") or FERROLING_TCP_PORT)
+                        self._discovered_host = new_host
+                        self._discovered_port = new_port
+                        if not self.manual_host:
+                            if not self._connected:
+                                self._reconnect_event.set()
+                            elif (
+                                (new_host != self._connected_host or new_port != self._connected_port)
+                                and time.monotonic() - self._last_rx_ts > min(3.5, self.heartbeat_timeout_sec * 0.6)
+                            ):
+                                self._close_socket()
+                                self._reconnect_event.set()
                 except Exception:
                     continue
         except Exception:
@@ -259,39 +319,58 @@ class FerroLingClient:
         return self._discovered_host, self._discovered_port
 
     def _tcp_client_loop(self) -> None:
-        last_scan_ts = 0.0
+        consecutive_failures = 0
         while self._running:
+            self._reconnect_event.clear()
             host, port = self._target_endpoint()
             if not host:
                 now = time.monotonic()
-                if now - last_scan_ts >= 5.0:
-                    last_scan_ts = now
+                if now - self._last_scan_ts >= 5.0:
+                    self._last_scan_ts = now
                     scanned = scan_lan_for_ferroling(port=self.port)
                     if scanned:
                         self._discovered_host = scanned
                         self._discovered_port = self.port
                         host, port = scanned, self.port
                 if not host:
-                    time.sleep(0.6)
+                    self._sleep_or_wake(0.6)
                     continue
 
             sock: Optional[socket.socket] = None
+            did_connect = False
+            got_data = False
             try:
-                sock = socket.create_connection((host, port), timeout=3.0)
-                sock.settimeout(5.0)
+                sock = socket.create_connection((host, port), timeout=self.connect_timeout_sec)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except Exception:
+                    pass
+                sock.settimeout(self.recv_timeout_sec)
                 with self._sock_lock:
+                    if not self._running:
+                        break
                     self._sock = sock
-                self._connected = True
-                self._connected_host = host
+                    self._connected = True
+                    self._connected_host = host
+                    self._connected_port = port
+                did_connect = True
+                self._last_rx_ts = time.monotonic()
 
                 buf = ""
                 while self._running:
                     try:
                         chunk = sock.recv(8192)
                     except socket.timeout:
+                        if time.monotonic() - self._last_rx_ts >= self.heartbeat_timeout_sec:
+                            # Peer stopped sending heartbeats (half-open/dead Wi-Fi link)
+                            break
                         continue
                     if not chunk:
                         break
+                    self._last_rx_ts = time.monotonic()
+                    got_data = True
+                    consecutive_failures = 0
                     buf += chunk.decode("utf-8", errors="replace")
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
@@ -299,7 +378,17 @@ class FerroLingClient:
             except Exception:
                 pass
             finally:
-                self._close_socket()
+                self._close_socket(expected_sock=sock)
+                if not did_connect or not got_data:
+                    consecutive_failures += 1
+                    if consecutive_failures >= 2 and not self.manual_host:
+                        # Phone IP may have changed after Wi-Fi reconnect; clear stale host to re-scan LAN
+                        self._discovered_host = ""
+                        self._last_scan_ts = 0.0
+                        consecutive_failures = 0
+                else:
+                    consecutive_failures = 0
+
                 if self.on_update and self._running:
                     self.on_update(
                         [],
@@ -310,7 +399,7 @@ class FerroLingClient:
                             detail="请确保手机已打开「飞灵小灵」并与电脑在同一 Wi-Fi 下",
                         ),
                     )
-                time.sleep(1.2)
+                self._sleep_or_wake(self.reconnect_backoff_sec)
 
     def _handle_line(self, line: str) -> None:
         trimmed = line.strip()
@@ -329,7 +418,7 @@ class FerroLingClient:
             connected=True,
             level="connected",
             summary=f"飞灵小灵 · {device} (Wi-Fi)",
-            detail=f"无线直连 {self._connected_host}:{self.port} · 免 USB 调试",
+            detail=f"无线直连 {self._connected_host}:{self._connected_port} · 免 USB 调试",
             serial=f"ferroling:{self._connected_host}",
             model=device,
             is_wireless=True,

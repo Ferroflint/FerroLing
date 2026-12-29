@@ -11,6 +11,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
@@ -35,6 +36,7 @@ object LanBridgeServer {
     @Volatile
     private var running = false
 
+    @Volatile
     private var serverSocket: ServerSocket? = null
 
     val connectedClientCount: Int
@@ -45,50 +47,92 @@ object LanBridgeServer {
         if (running) return
         running = true
 
-        // 1. TCP accept loop
+        // 1. Self-healing TCP accept loop (rebinds automatically after Wi-Fi reset / socket error)
         thread(name = "FerroLing-TCP-Accept", isDaemon = true) {
-            try {
-                val ss = ServerSocket(TCP_PORT)
-                ss.reuseAddress = true
-                serverSocket = ss
-                while (running) {
-                    val sock = try {
-                        ss.accept()
-                    } catch (_: Exception) {
-                        break
+            while (running) {
+                var ss: ServerSocket? = null
+                try {
+                    ss = ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(TCP_PORT))
                     }
-                    handleClient(sock)
+                    serverSocket = ss
+                    while (running && !ss.isClosed) {
+                        val sock = ss.accept()
+                        handleClient(sock)
+                    }
+                } catch (_: Exception) {
+                    try {
+                        ss?.close()
+                    } catch (_: Exception) {
+                    }
+                    if (serverSocket === ss) {
+                        serverSocket = null
+                    }
+                    if (running) {
+                        try {
+                            Thread.sleep(1500)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
                 }
-            } catch (_: Exception) {
-                running = false
             }
         }
 
-        // 2. UDP auto-discovery beacon loop
+        // 2. UDP auto-discovery beacon loop (recreates socket on network change & sends to subnet + global broadcast)
         thread(name = "FerroLing-UDP-Beacon", isDaemon = true) {
             var udp: DatagramSocket? = null
             try {
-                udp = DatagramSocket()
-                udp.broadcast = true
-                val broadcastAddr = InetAddress.getByName("255.255.255.255")
+                val globalBroadcast = InetAddress.getByName("255.255.255.255")
                 while (running) {
                     try {
+                        val sock = udp ?: DatagramSocket().apply {
+                            broadcast = true
+                            reuseAddress = true
+                        }.also { udp = it }
+
                         val payload = JSONObject().apply {
                             put("type", "ferroling_beacon")
                             put("version", 1)
                             put("device", Build.MODEL ?: "Android")
                             put("port", TCP_PORT)
                         }.toString().toByteArray(Charsets.UTF_8)
-                        val packet = DatagramPacket(
-                            payload,
-                            payload.size,
-                            broadcastAddr,
-                            UDP_DISCOVERY_PORT
-                        )
-                        udp.send(packet)
+
+                        val targets = collectBroadcastAddresses(globalBroadcast)
+                        var sentAny = false
+                        for (addr in targets) {
+                            try {
+                                val packet = DatagramPacket(
+                                    payload,
+                                    payload.size,
+                                    addr,
+                                    UDP_DISCOVERY_PORT
+                                )
+                                sock.send(packet)
+                                sentAny = true
+                            } catch (_: Exception) {
+                            }
+                        }
+                        if (!sentAny) {
+                            try {
+                                udp?.close()
+                            } catch (_: Exception) {
+                            }
+                            udp = null
+                        }
                     } catch (_: Exception) {
+                        try {
+                            udp?.close()
+                        } catch (_: Exception) {
+                        }
+                        udp = null
                     }
-                    Thread.sleep(2000)
+                    try {
+                        Thread.sleep(2000)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                 }
             } catch (_: Exception) {
             } finally {
@@ -99,29 +143,66 @@ object LanBridgeServer {
             }
         }
 
-        // 3. Periodic heartbeat push (keeps time sync fresh)
+        // 3. Periodic heartbeat push (refreshes live MediaController state & keeps time sync fresh)
         thread(name = "FerroLing-Heartbeat", isDaemon = true) {
+            var tickCount = 0
             while (running) {
                 try {
                     if (clients.isNotEmpty()) {
+                        tickCount += 1
+                        if (tickCount % 3 == 0) {
+                            MediaSessionBridge.ensureActiveSessionsBound()
+                        }
+                        MediaSessionBridge.refreshSessionsSnapshot()
                         broadcastSessionsJson(MediaSessionBridge.buildSessionsJson())
                     }
                     Thread.sleep(1500)
+                } catch (_: InterruptedException) {
+                    break
                 } catch (_: Exception) {
                 }
             }
         }
     }
 
+    private fun collectBroadcastAddresses(globalBroadcast: InetAddress): List<InetAddress> {
+        val result = LinkedHashSet<InetAddress>()
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            if (ifaces != null) {
+                while (ifaces.hasMoreElements()) {
+                    val iface = ifaces.nextElement()
+                    if (!iface.isUp || iface.isLoopback) continue
+                    for (ia in iface.interfaceAddresses) {
+                        val bcast = ia.broadcast
+                        if (bcast is Inet4Address && !bcast.isLoopbackAddress) {
+                            result.add(bcast)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        result.add(globalBroadcast)
+        return result.toList()
+    }
+
     private fun handleClient(socket: Socket) {
         thread(name = "FerroLing-Client-${socket.inetAddress.hostAddress}", isDaemon = true) {
+            try {
+                socket.keepAlive = true
+                socket.tcpNoDelay = true
+            } catch (_: Exception) {
+            }
             val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
             val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
             val conn = ClientConn(socket, writer)
             clients.add(conn)
+            MediaSessionBridge.ensureActiveSessionsBound()
+            MediaSessionBridge.refreshSessionsSnapshot()
             MediaSessionBridge.notifyListenerStateChanged()
 
-            // Immediately send current snapshot
+            // Immediately send fresh current snapshot
             sendLine(conn, MediaSessionBridge.buildSessionsJson())
 
             try {

@@ -47,6 +47,10 @@ class AdbPollThread(QThread):
         self.monitor.adb_path = path
         self._poll_now = True
 
+    def remember_wireless_serial(self, address: str) -> None:
+        self.monitor.remember_wireless_serial(address)
+        self._poll_now = True
+
     def trigger_immediate_poll(self) -> None:
         self._poll_now = True
 
@@ -138,11 +142,12 @@ class SeekYoutubeThread(QThread):
 class SubtitleLoadThread(QThread):
     """Background worker that resolves video/song and downloads synced subtitles or LRC lyrics."""
 
-    finished_load = Signal(object)  # SubtitleFetchResult
+    finished_load = Signal(int, object)  # (request_id, SubtitleFetchResult)
 
     def __init__(
         self,
         config: AppConfig,
+        request_id: int = 0,
         title: str = "",
         artist: str = "",
         source_type: str = "youtube",
@@ -150,6 +155,7 @@ class SubtitleLoadThread(QThread):
     ) -> None:
         super().__init__()
         self.config = config
+        self.request_id = request_id
         self.title = title
         self.artist = artist
         self.source_type = source_type
@@ -164,7 +170,7 @@ class SubtitleLoadThread(QThread):
                 show_bilingual=self.config.show_bilingual,
                 proxy=self.config.proxy,
             )
-            self.finished_load.emit(result)
+            self.finished_load.emit(self.request_id, result)
             return
 
         video_id = self.explicit_video_id
@@ -181,25 +187,27 @@ class SubtitleLoadThread(QThread):
                     resolved_title = found_title
             except Exception as exc:
                 self.finished_load.emit(
+                    self.request_id,
                     SubtitleFetchResult(
                         video_id="",
                         video_title=self.title,
                         primary=None,
                         secondary=None,
                         message=f"搜索匹配视频失败: {exc}",
-                    )
+                    ),
                 )
                 return
 
         if not video_id:
             self.finished_load.emit(
+                self.request_id,
                 SubtitleFetchResult(
                     video_id="",
                     video_title=self.title,
                     primary=None,
                     secondary=None,
                     message="未找到匹配的 YouTube 视频（可点击底部「手动链接」输入）",
-                )
+                ),
             )
             return
 
@@ -211,7 +219,7 @@ class SubtitleLoadThread(QThread):
             show_bilingual=self.config.show_bilingual,
             proxy=self.config.proxy,
         )
-        self.finished_load.emit(result)
+        self.finished_load.emit(self.request_id, result)
 
 
 class BatchTranslateThread(QThread):
@@ -286,7 +294,10 @@ class Controller(QObject):
         self._latest_sessions: List[PlaybackSnapshot] = []
         self._selected_package: str = ""  # "" = auto follow
         self._latest_status: Optional[DeviceStatus] = None
+        self._pending_reconnect_recovery: bool = False
         self._active_media_key: str = ""
+        self._loading_media_key: str = ""
+        self._subtitle_load_seq: int = 0
         self._manual_video_id: Optional[str] = None
         self._active_workers: set[QThread] = set()
         self._full_translate_worker: Optional[BatchTranslateThread] = None
@@ -529,17 +540,25 @@ class Controller(QObject):
             self.panel.update_subtitle_status(f"跳转失败: {msg}")
 
     def _on_refresh_connection(self) -> None:
+        if self.config.connection_mode in ("auto", "ferroling"):
+            self.ferroling_client.reconnect(clear_discovered=True)
         self.adb_thread.trigger_immediate_poll()
+        if self.sync_engine.primary is None and not self._loading_media_key:
+            self._reload_current_subtitles()
 
     def _on_wireless_connect(self, address: str) -> None:
         worker = WirelessConnectThread(self.config.adb_path, address)
-        worker.finished_connect.connect(self._on_wireless_finished)
+        worker.finished_connect.connect(
+            lambda ok, message, addr=address: self._on_wireless_finished(ok, message, addr)
+        )
         self._track_worker(worker)
         worker.start()
 
-    def _on_wireless_finished(self, ok: bool, message: str) -> None:
+    def _on_wireless_finished(self, ok: bool, message: str, address: str = "") -> None:
         self.panel.show_wireless_result(ok, message)
         if ok:
+            if address:
+                self.adb_thread.remember_wireless_serial(address)
             self.adb_thread.trigger_immediate_poll()
 
     def _on_overlay_middle_click_bilingual(self) -> None:
@@ -573,6 +592,13 @@ class Controller(QObject):
             self._latest_sessions = list(sessions)
             self._latest_status = status
             self._apply_sessions(self._latest_sessions, status)
+        else:
+            # In "auto" mode, clear stale FerroLing snapshot immediately and wake ADB fallback
+            if self._latest_status is not None and self._latest_status.serial.startswith("ferroling:"):
+                self._latest_sessions = []
+                self._latest_status = status
+                self._apply_sessions([], status)
+            self.adb_thread.trigger_immediate_poll()
 
     def _on_adb_sessions(
         self, sessions: List[PlaybackSnapshot], status: DeviceStatus
@@ -592,17 +618,41 @@ class Controller(QObject):
         self._latest_snapshot = snapshot
         self.panel.update_device_status(status, snapshot, all_sessions=sessions)
 
-        if not status.connected or snapshot is None:
+        if not status.connected:
+            self._pending_reconnect_recovery = True
             return
 
-        if not self._manual_video_id and snapshot.title:
-            if snapshot.media_key != self._active_media_key:
+        if snapshot is None:
+            return
+
+        reconnected = self._pending_reconnect_recovery
+        self._pending_reconnect_recovery = False
+
+        if self._manual_video_id:
+            if (
+                reconnected
+                and self.sync_engine.primary is None
+                and not self._loading_media_key
+            ):
+                self._start_subtitle_load(explicit_video_id=self._manual_video_id)
+        elif snapshot.title:
+            media_changed = snapshot.media_key != self._active_media_key
+            needs_retry = (
+                reconnected
+                and self.sync_engine.primary is None
+                and self._loading_media_key != snapshot.media_key
+            )
+            if media_changed or needs_retry:
                 self._active_media_key = snapshot.media_key
                 self._start_subtitle_load(
                     title=snapshot.title,
                     artist=snapshot.artist,
                     source_type=snapshot.source_type,
+                    media_key=snapshot.media_key,
                 )
+
+        if reconnected and self.sync_engine.primary is not None:
+            self._on_tick()
 
     def _push_active_subtitles_to_views(self, idx: int) -> None:
         if self.sync_engine.primary is None or idx < 0:
@@ -653,7 +703,12 @@ class Controller(QObject):
         artist: str = "",
         source_type: str = "youtube",
         explicit_video_id: Optional[str] = None,
+        media_key: str = "",
     ) -> None:
+        self._subtitle_load_seq += 1
+        req_id = self._subtitle_load_seq
+        self._loading_media_key = media_key or explicit_video_id or title
+
         self._stop_full_translate()
         self.sync_engine.clear()
         self._index_translations.clear()
@@ -669,6 +724,7 @@ class Controller(QObject):
 
         loader = SubtitleLoadThread(
             config=self.config,
+            request_id=req_id,
             title=title,
             artist=artist,
             source_type=source_type,
@@ -678,7 +734,11 @@ class Controller(QObject):
         self._track_worker(loader)
         loader.start()
 
-    def _on_subtitles_loaded(self, result: SubtitleFetchResult) -> None:
+    def _on_subtitles_loaded(self, request_id: int, result: SubtitleFetchResult) -> None:
+        if request_id != self._subtitle_load_seq:
+            return
+        self._loading_media_key = ""
+
         if result.primary is None:
             self.overlay.set_subtitles(result.message, "")
             self.panel.update_focus_subtitles("", result.message, "", "")
@@ -720,6 +780,9 @@ class Controller(QObject):
                 if cur_idx >= 0:
                     start_idx = cur_idx
             self._ensure_window_translated(start_idx)
+
+        if self._latest_snapshot is not None:
+            self._on_tick()
 
     def _ensure_window_translated(self, center_idx: int, lookahead: int = 20) -> None:
         if self.sync_engine.primary is None or not self.sync_engine.video_id:
@@ -910,6 +973,7 @@ class Controller(QObject):
                 title=self._latest_snapshot.title,
                 artist=self._latest_snapshot.artist,
                 source_type=self._latest_snapshot.source_type,
+                media_key=self._latest_snapshot.media_key,
             )
 
 

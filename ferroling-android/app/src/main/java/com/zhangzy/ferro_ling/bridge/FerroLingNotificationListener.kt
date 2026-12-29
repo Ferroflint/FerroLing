@@ -15,6 +15,6 @@ class FerroLingNotificationListener : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
-        MediaSessionBridge.notifyListenerStateChanged()
+        MediaSessionBridge.onListenerDisconnected()
     }
 }

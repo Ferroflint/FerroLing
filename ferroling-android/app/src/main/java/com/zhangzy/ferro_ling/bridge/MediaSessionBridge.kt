@@ -69,6 +69,31 @@ object MediaSessionBridge {
         notifyUi()
     }
 
+    fun onListenerDisconnected() {
+        mainHandler.post {
+            val mgr = sessionManager
+            val listener = activeSessionsListener
+            if (mgr != null && listener != null) {
+                try {
+                    mgr.removeOnActiveSessionsChangedListener(listener)
+                } catch (_: Exception) {
+                }
+            }
+            activeSessionsListener = null
+            started = false
+            notifyUi()
+        }
+    }
+
+    fun ensureActiveSessionsBound() {
+        val ctx = appContext ?: return
+        if (!isNotificationAccessGranted(ctx)) return
+        if (started && trackedControllers.isNotEmpty()) return
+        mainHandler.post {
+            attachSessionManager(ctx)
+        }
+    }
+
     fun ensureStarted(context: Context) {
         appContext = context.applicationContext
         LanBridgeServer.start(context.applicationContext)
@@ -142,11 +167,19 @@ object MediaSessionBridge {
         rebuildAndBroadcast()
     }
 
-    fun rebuildAndBroadcast() {
+    fun refreshSessionsSnapshot() {
         val rawList = mutableListOf<Pair<Int, SessionInfo>>()
         for ((ctrl, _) in trackedControllers) {
-            val state = ctrl.playbackState ?: continue
-            val meta = ctrl.metadata
+            val state = try {
+                ctrl.playbackState
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            val meta = try {
+                ctrl.metadata
+            } catch (_: Exception) {
+                null
+            }
             val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
                 ?: meta?.description?.title?.toString()
                 ?: ""
@@ -185,6 +218,10 @@ object MediaSessionBridge {
         }
 
         latestSessions = deduped
+    }
+
+    fun rebuildAndBroadcast() {
+        refreshSessionsSnapshot()
         LanBridgeServer.broadcastSessionsJson(buildSessionsJson())
         notifyUi()
     }
